@@ -1,7 +1,8 @@
 """AI Portal Gateway interceptor (lambda-ai-portal-intercepter).
 
-AgentCore Gateway `gw-ai-portal` 로 들어오는 MCP 요청(REQUEST)과 나가는 응답(RESPONSE)을 관찰해 CloudWatch Logs 에 남긴다.
-지금은 모두 그대로 통과시킨다. 추후 특정 MCP(target/tool)로 가는 흐름을 accept / block 하려면 decide() 만 바꾸면 된다.
+AgentCore Gateway `gw-ai-portal` 로 들어오는 MCP 요청(REQUEST)과 나가는 응답(RESPONSE)을 처리한다.
+REQUEST: JWT 사용자의 target 별 사용 승인을 검사해 accept / block.
+RESPONSE: tools/list 결과에서 미승인 target 의 tool 을 숨긴다.
 
 로그에는 호출자(IAM principal ARN)·context 전체(자격 증명으로 보이는 키의 값은 가림)·메서드·tool 이름·인자 이름(키)·응답 상태만 남기고, 헤더(SigV4 서명)·인자 값·응답 본문은 남기지 않는다.
 실측: 이벤트는 {"interceptorInputVersion","mcp":{"gatewayRequest":{body,headers,path,httpMethod,context},"gatewayResponse":null|{...},"rawGatewayRequest"}}.
@@ -149,17 +150,22 @@ def _target_item(gw: str, target: str) -> dict | None:
     return _load_item(sk) if sk else None
 
 
-def _any_target_approved(gw: str, email: str) -> bool:
-    """이 gateway 에 묶인 승인 필요 runtime 중 하나라도 이 사용자가 승인됐는가(tools/list 용)."""
+def _approved_bound_targets(gw: str, email: str) -> set[str]:
+    """이 gateway 에 묶인 승인 필요 runtime 중 이 사용자가 승인된 target 이름 집합."""
     _maybe_refresh(gw)
-    prefix = f"{gw}|"
+    out, prefix = set(), f"{gw}|"
     for key, sk in list((_ids.get("targets") or {}).items()):
         if not key.startswith(prefix):
             continue
         item = _load_item(sk)
         if item and email in item["approved"]:
-            return True
-    return False
+            out.add(key[len(prefix):])
+    return out
+
+
+def _any_target_approved(gw: str, email: str) -> bool:
+    """이 gateway 에 묶인 승인 필요 runtime 중 하나라도 이 사용자가 승인됐는가(tools/list 용)."""
+    return bool(_approved_bound_targets(gw, email))
 
 
 def _is_approved(claims: dict, gw: str, target: str = "") -> bool:
@@ -193,13 +199,62 @@ def _gateway_id(mcp: dict) -> str:
     return host.split(".")[0] if isinstance(host, str) else ""
 
 
+def _tool_target(name: str) -> str:
+    """Gateway tool 이름(`<target>___<tool>`)에서 target. 구분자가 없으면 ''."""
+    return name.partition("___")[0] if isinstance(name, str) and "___" in name else ""
+
+
 def _rpc_target(rpc: dict) -> str:
-    """tools/call 의 Gateway tool 이름(`<target>___<tool>`)에서 target. 없으면 ''."""
+    """tools/call 의 Gateway tool 이름에서 target. 없으면 ''."""
     if (rpc.get("method") or "") != "tools/call":
         return ""
     params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
     name = params.get("name") if isinstance(params.get("name"), str) else ""
-    return name.partition("___")[0] if "___" in name else ""
+    return _tool_target(name)
+
+
+def _tool_visible(gw: str, name: str, gw_ok: bool, approved_targets: set[str]) -> bool:
+    """tools/list 항목을 이 사용자에게 보일지. 승인 필요 runtime target 이면 그 승인만, 아니면 gateway 승인."""
+    target = _tool_target(name)
+    if target and f"{gw}|{target}" in (_ids.get("targets") or {}):
+        return target in approved_targets
+    return gw_ok
+
+
+def _filter_tools_list(mcp: dict, body: dict) -> dict:
+    """tools/list 응답에서 승인된 target 의 tool 만 남긴다. IAM·비목록·ENFORCE 꺼짐은 그대로.
+    조회 실패·이메일 없음은 빈 목록(fail-closed)."""
+    if not ENFORCE:
+        return body
+    req = _rpc((mcp.get("gatewayRequest") or {}).get("body"))
+    if (req.get("method") or "") != "tools/list":
+        return body
+    result = body.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+        return body
+    claims = _bearer_claims((mcp.get("gatewayRequest") or {}).get("headers"))
+    if claims is None:
+        return body                                                     # IAM 등: 필터하지 않음
+    gw = _gateway_id(mcp)
+    if not gw:
+        return {**body, "result": {**result, "tools": []}}
+    try:
+        email = _email(claims)
+        if not email:
+            tools = []
+        else:
+            item = _gateway_item(gw)
+            gw_ok = bool(item and email in item["approved"])
+            approved = _approved_bound_targets(gw, email)
+            tools = [t for t in result["tools"]
+                     if isinstance(t, dict) and _tool_visible(gw, t.get("name") or "", gw_ok, approved)]
+        if len(tools) != len(result["tools"]):
+            log.info(json.dumps({"interceptor": "ai-portal", "tools_list_filtered": True,
+                                 "before": len(result["tools"]), "after": len(tools), "gateway": gw}))
+        return {**body, "result": {**result, "tools": tools}}
+    except Exception as e:  # noqa: BLE001
+        log.warning(json.dumps({"interceptor": "ai-portal", "tools_list_filter_failed": type(e).__name__}))
+        return {**body, "result": {**result, "tools": []}}
 
 
 def decide(point: str, rpc: dict, mcp: dict | None = None) -> dict:
@@ -378,10 +433,11 @@ def handler(event, _ctx):
     req = _rpc((mcp.get("gatewayRequest") or {}).get("body"))
     log.info(json.dumps({"interceptor": "ai-portal", **_summary(point, mcp, req)}, ensure_ascii=False))
 
-    if is_response:                                             # 응답은 그대로 돌려보낸다
+    if is_response:                                             # tools/list 는 승인된 tool 만 남기고, 그 외는 그대로
         _emit_safe("RESPONSE", mcp, req)
         resp = mcp.get("gatewayResponse") or {}
-        out = {"body": resp.get("body", {})}
+        body = _filter_tools_list(mcp, _rpc(resp.get("body")))
+        out = {"body": body if body else resp.get("body", {})}
         if resp.get("statusCode") is not None:
             out["statusCode"] = resp["statusCode"]
         if resp.get("headers"):

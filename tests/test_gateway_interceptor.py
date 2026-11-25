@@ -307,6 +307,62 @@ def test_responses_are_never_blocked(lam):
     assert "transformedGatewayResponse" in lam.handler(ev, None)["mcp"] and lam.handler(ev, None)["mcp"]["transformedGatewayResponse"]["statusCode"] == 200
 
 
+def jlist_resp(token, tools, host=f"{GW_ID}.gateway.bedrock-agentcore.us-east-1.amazonaws.com"):
+    """tools/list RESPONSE 이벤트. REQUEST 와 같은 Host·Bearer 로 승인 필터가 동작한다."""
+    h = {"Host": host, "Content-Type": "application/json"}
+    if token:
+        h["Authorization"] = "Bearer " + token
+    return {"interceptorInputVersion": "1.0", "mcp": {
+        "gatewayRequest": {"path": "/mcp", "httpMethod": "POST", "headers": h, "context": None,
+                           "body": {"jsonrpc": "2.0", "id": 5, "method": "tools/list"}},
+        "gatewayResponse": {"statusCode": 200, "headers": {"Content-Type": "application/json"},
+                            "body": {"jsonrpc": "2.0", "id": 5, "result": {"tools": tools}}}}}
+
+
+def _tool(name, desc=""):
+    return {"name": name, "description": desc or name, "inputSchema": {"type": "object"}}
+
+
+def test_tools_list_response_hides_unapproved_targets(lam, aws):
+    """gateway 승인만 있으면 기본 target 은 보이고, 미승인 runtime target 은 목록에서 빠진다."""
+    aws(approved=[EMAIL], runtimes=[{"name": "hr_advisor", "approved": ["other@x.com"]}])
+    tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql"), _tool("hr-advisor___ping")]
+    out = lam.handler(jlist_resp(jwt(), tools), None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert [t["name"] for t in out["result"]["tools"]] == ["knowledge-mcp___search"]
+
+
+def test_tools_list_response_shows_only_approved_runtime_when_gateway_not_approved(lam, aws):
+    """runtime 승인만 있으면 그 target tool 만 보이고 gateway 기본 tool 은 숨긴다."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
+    tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql"), _tool("other-mcp___x")]
+    out = lam.handler(jlist_resp(jwt(), tools), None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert [t["name"] for t in out["result"]["tools"]] == ["hr-advisor___sql"]
+
+
+def test_tools_list_response_keeps_all_when_user_has_gateway_and_runtime(lam, aws):
+    aws(approved=[EMAIL], runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
+    tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql")]
+    out = lam.handler(jlist_resp(jwt(), tools), None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert [t["name"] for t in out["result"]["tools"]] == ["knowledge-mcp___search", "hr-advisor___sql"]
+
+
+def test_tools_list_response_iam_callers_are_not_filtered(lam, aws):
+    aws(approved=[])
+    tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql")]
+    ev = jlist_resp(None, tools)
+    ev["mcp"]["gatewayRequest"]["context"] = {"identity": {"awsPrincipalArn": "arn:aws:iam::1:user/a"}}
+    out = lam.handler(ev, None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert [t["name"] for t in out["result"]["tools"]] == ["knowledge-mcp___search", "hr-advisor___sql"]
+
+
+def test_tools_list_filter_is_skipped_when_enforce_off(lam, aws, monkeypatch):
+    monkeypatch.setattr(lam, "ENFORCE", False)
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["other@x.com"]}])
+    tools = [_tool("hr-advisor___sql"), _tool("knowledge-mcp___search")]
+    out = lam.handler(jlist_resp(jwt(), tools), None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert len(out["result"]["tools"]) == 2
+
+
 def test_the_token_never_reaches_the_logs(lam, aws, caplog):
     aws(approved=[EMAIL]); caplog.set_level(logging.INFO)
     lam.handler(jreq(jwt(), method="tools/call", name="x", arguments={"q": "TOP-SECRET-VALUE"}), None)

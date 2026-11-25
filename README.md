@@ -257,7 +257,7 @@ REQUEST 입력 예(헤더는 `passRequestHeaders: true`일 때만):
 
 - **통과**: `transformedGatewayRequest`를 반환하면 Gateway가 target을 호출합니다.
 - **차단(short-circuit)**: `transformedGatewayResponse`를 반환하면 **target을 호출하지 않고** 그 내용을 바로 응답합니다.
-- RESPONSE는 `gatewayRequest`와 `gatewayResponse`를 함께 받습니다. AI Portal 구현은 RESPONSE에서 본문을 수정하지 않고 로그만 남긴 뒤 통과시킵니다.
+- RESPONSE는 `gatewayRequest`와 `gatewayResponse`를 함께 받습니다. AI Portal은 `tools/list` 응답에서 미승인 target의 tool을 걸러내고, 그 외 응답은 로그만 남긴 뒤 통과시킵니다.
 
 ### AI Portal 처리 흐름
 
@@ -266,12 +266,12 @@ Caller ─ Bearer(Cognito Access Token) ─▶ Gateway(CUSTOM_JWT 검증)
     ─▶ REQUEST Interceptor (decide)
          ├ accept → transformedGatewayRequest → MCP Target
          └ block  → transformedGatewayResponse (JSON-RPC error, target 생략)
-    ─▶ RESPONSE Interceptor (로그만) ─▶ Caller
+    ─▶ RESPONSE Interceptor (tools/list 필터) ─▶ Caller
 ```
 
 1. `gatewayResponse` 유무로 REQUEST / RESPONSE를 구분합니다.
 2. CloudWatch에 요약 로그를 남깁니다(토큰·인자 값·응답 본문은 남기지 않음).
-3. RESPONSE면 Firehose 로그 후 응답을 그대로 반환합니다.
+3. RESPONSE면 Firehose 로그 후, `tools/list`는 승인된 target의 tool만 남기고 반환합니다.
 4. REQUEST면 `decide()` → (`ENFORCE_GROUPS=0`이면 block도 로그만) → Firehose → accept/block 반환합니다.
 
 `initialize` · `ping` · `notifications/initialized` · `notifications/cancelled`는 연결 단계라 승인 검사 없이 통과합니다. IAM 호출(`context.identity` 있음, JWT 없음)도 이 검사 대상이 아닙니다.
@@ -304,7 +304,7 @@ Cognito Access Token payload 예:
 1. `_email(claims)`로 이메일을 구합니다. 없으면 거절(fail-closed).
 2. `tools/call`이고 tool 이름이 `<target>___<tool>`이며 그 target이 **승인 필요 runtime**으로 묶여 있으면 → 해당 MCP의 `approved_users`만 봅니다.
 3. 그 외(`knowledge-mcp`, `tools/list` 등)는 gateway MCP의 `approved_users`를 봅니다.
-4. `tools/list`처럼 target이 비어 있으면, 이 gateway에 묶인 runtime 중 **하나라도** 승인된 사용자면 목록 조회를 허용합니다.
+4. `tools/list`처럼 target이 비어 있으면, 이 gateway에 묶인 runtime 중 **하나라도** 승인된 사용자면 목록 조회를 허용합니다. RESPONSE에서는 tool 이름(`<target>___…`)별로 다시 걸러, 승인 필요 runtime은 그 MCP 승인자만·그 외 target은 gateway 승인자에게만 보이게 합니다.
 
 Gateway ID는 `Host` 헤더의 첫 라벨(`<gateway-id>.gateway.bedrock-agentcore.<region>.amazonaws.com`)에서 읽습니다. MCP 항목 sk 매핑은 약 60초 캐시하고, `approved_users` 본문은 승인 취소 즉시 반영을 위해 ConsistentRead로 매번 읽습니다. **소유자도 예외 없이** 승인이 필요합니다.
 
