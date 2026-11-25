@@ -51,14 +51,20 @@ DOC_SHARING_PROMPT = (
 
 
 def get_max_output_tokens(model_id: str = "") -> int:
-    """Bedrock Anthropic Claude 모델별 출력 토큰 상한(agentcore-harness 와 동일)."""
-    mid = model_id.lower()
-    if "claude-opus-4-7" in mid or "claude-opus-4-6" in mid:
+    """Bedrock Anthropic Claude 모델별 출력 토큰 상한(agentic-work runtime 과 동일)."""
+    mid = (model_id or "").lower()
+    if "fable" in mid:
+        return 128000
+    if "claude-sonnet-5" in mid or "claude-5-sonnet" in mid:
+        return 128000
+    if "claude-opus-5" in mid or "claude-5-opus" in mid:
+        return 128000
+    if "claude-opus-4-6" in mid or "claude-opus-4-7" in mid:
         return 128000
     if "claude-opus-4-5" in mid:
         return 64000
     if "claude-opus-4" in mid or "claude-4-opus" in mid:
-        return 128000
+        return 32000
     if "claude-sonnet-4" in mid or "claude-4-sonnet" in mid or "claude-haiku-4" in mid:
         return 64000
     return 8192
