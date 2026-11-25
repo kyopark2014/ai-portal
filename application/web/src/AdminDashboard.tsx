@@ -4,6 +4,7 @@ import type { Dashboard, Kind } from "./api";
 import { ago } from "./Explore";
 import ConfirmDialog, { type ConfirmSpec } from "./ConfirmDialog";
 import LogViewer from "./LogViewer";
+import GatewayBodyLogViewer from "./GatewayBodyLogViewer";
 
 const KIND_LABEL: Record<string, string> = { prompt: "Prompt", mcp: "MCP", skill: "Skill", agent: "Agent" };
 const KINDS: Kind[] = ["prompt", "mcp", "skill", "agent"];
@@ -24,7 +25,7 @@ function Counts({ c }: { c?: Record<string, number> }) {
 }
 
 export default function AdminDashboard() {
-  const [tab, setTab] = useState<"stats" | "logs">("stats");
+  const [tab, setTab] = useState<"stats" | "logs" | "gateway-body">("stats");
   const [d, setD] = useState<Dashboard | null>(null);
   const [err, setErr] = useState("");
   const [q, setQ] = useState("");
@@ -42,8 +43,10 @@ export default function AdminDashboard() {
       <div className="seg" role="tablist" aria-label="관리 메뉴" style={{ marginBottom: ".8rem" }}>
         <button type="button" role="tab" aria-selected={tab === "stats"} className={tab === "stats" ? "on" : ""} onClick={() => setTab("stats")}>현황</button>
         <button type="button" role="tab" aria-selected={tab === "logs"} className={tab === "logs" ? "on" : ""} onClick={() => setTab("logs")}>로그 확인</button>
+        <button type="button" role="tab" aria-selected={tab === "gateway-body"} className={tab === "gateway-body" ? "on" : ""} onClick={() => setTab("gateway-body")}>Gateway 본문 로그</button>
       </div>
       {tab === "logs" && <LogViewer />}
+      {tab === "gateway-body" && <GatewayBodyLogViewer />}
       {tab === "stats" && <>
       {err && <p className="note error" role="alert">{err}</p>}
       {!d && loading && <p className="sub">불러오는 중…</p>}

@@ -260,3 +260,39 @@ export const logStart = (q: LogQuery) => callErr<{ query_id: string }>("/api/adm
 export const logStatus = (id: string) => callErr<{ state: string; reason: string; scanned_bytes: number | null; millis: number | null }>(`/api/admin/logs/query/${id}`);
 export const logResults = (id: string) => callErr<{ columns: string[]; rows: LogRow[]; truncated: boolean; scanned_bytes: number | null }>(`/api/admin/logs/query/${id}/results`);
 export const logDownloadUrl = (id: string, format: "csv" | "json") => `/api/admin/logs/query/${id}/download?format=${format}`;
+
+// ── Gateway 본문 로그 (관리자) ──
+export interface GatewayBodyLogMeta {
+  retention_days: number; bucket: string; table: string; workgroup: string; note: string;
+}
+export interface GatewayBodyLogRow {
+  requested_at: string | null; request_id: string; user_email: string | null; user_id: string | null;
+  sso_subject: string | null; provider: string | null; client: string | null; model_alias: string | null;
+  status: string | null; is_streaming: boolean; date: string | null; s3_path: string | null;
+  prompt_preview: string | null;
+}
+export interface GatewayBodyLogQuery {
+  start: string; end: string; user: string; model: string; status: string;
+  provider: string; client: string; streaming: string;
+}
+export interface GatewayBodyLogDetail extends GatewayBodyLogRow {
+  prompt_preview: string | null;
+  request_body: unknown; response_body: unknown; error: unknown; s3_key: string;
+  completed_at?: string | null;
+}
+export const gatewayBodyLogMeta = () => callErr<GatewayBodyLogMeta>("/api/admin/gateway-body-logs/meta");
+export const gatewayBodyLogStart = (q: GatewayBodyLogQuery) =>
+  callErr<{ query_id: string; empty: boolean }>("/api/admin/gateway-body-logs/query", json("POST", q));
+export const gatewayBodyLogStatus = (id: string) =>
+  callErr<{ state: string; reason: string; scanned_bytes: number | null; millis: number | null }>(
+    `/api/admin/gateway-body-logs/query/${id}`);
+export const gatewayBodyLogResults = (id: string) =>
+  callErr<{ columns: string[]; rows: GatewayBodyLogRow[]; truncated: boolean; scanned_bytes: number | null }>(
+    `/api/admin/gateway-body-logs/query/${id}/results`);
+export const gatewayBodyLogDownloadUrl = (id: string, format: "csv" | "json") =>
+  `/api/admin/gateway-body-logs/query/${id}/download?format=${format}`;
+export const gatewayBodyLogDetail = (requestId: string, dt: string, s3Path = "") => {
+  const q = new URLSearchParams({ request_id: requestId, dt });
+  if (s3Path) q.set("s3_path", s3Path);
+  return callErr<GatewayBodyLogDetail>(`/api/admin/gateway-body-logs/detail?${q}`);
+};

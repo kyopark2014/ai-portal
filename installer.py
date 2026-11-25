@@ -22,6 +22,7 @@
   python installer.py                       # 전체 설치
   python installer.py --skip-docker-build   # 인프라만 갱신(ECR 최신 이미지 재사용)
   python installer.py --image-only          # 이미지 빌드/푸시 후 서비스 재배포
+  python installer.py --gateway-body-logs-only  # Gateway 본문 로그 Glue/IAM 만 갱신
 """
 from __future__ import annotations
 
@@ -85,6 +86,22 @@ LOG_GLUE_DB = project_name.replace("-", "_")                       # ai_portal
 LOG_GLUE_TABLE = "request_logs"
 LOG_ATHENA_WORKGROUP = f"{project_name}-logs"
 LOG_ATHENA_SCAN_LIMIT = 10 * 1024 ** 3                              # 쿼리 하나가 스캔할 수 있는 상한(10GB). 넘으면 취소된다
+
+# ── Gateway 본문 로그(읽기 전용 카탈로그): Firehose/버킷은 awsome-ai-gateway Terraform 소유 ──
+# Athena/Glue 는 포털 리전(us-west-2). S3 버킷은 Gateway 리전(ap-northeast-2) — cross-region 조회.
+GATEWAY_BODY_LOG_TABLE = "gateway_body_logs"
+GATEWAY_BODY_LOG_REGION = "ap-northeast-2"
+GATEWAY_BODY_LOG_PROJECT = "llm-gateway"
+GATEWAY_BODY_LOG_ENV = "prod"
+# Cognito User Pool (Gateway OIDC). 이메일↔sso_subject 조인에 쓴다.
+GATEWAY_COGNITO_USER_POOL_ID = "ap-northeast-2_xa33nFlY3"
+GATEWAY_COGNITO_REGION = "ap-northeast-2"
+
+
+def gateway_body_log_bucket() -> str:
+    cfg = load_config()
+    return (cfg.get("gateway_body_log_bucket")
+            or f"{GATEWAY_BODY_LOG_PROJECT}-{GATEWAY_BODY_LOG_ENV}-gateway-body-logs-{account_id}")
 
 
 # ── helpers ─────────────────────────────────────────────────────────
@@ -294,14 +311,20 @@ DOC_SHARING_SKILL_PREFIX = "skills/doc-sharing/"
 
 
 def get_max_output_tokens(model_id: str = "") -> int:
-    """Bedrock Anthropic Claude 모델별 출력 토큰 상한(agentcore-harness 와 동일)."""
-    mid = model_id.lower()
-    if "claude-opus-4-7" in mid or "claude-opus-4-6" in mid:
+    """Bedrock Anthropic Claude 모델별 출력 토큰 상한(agentic-work runtime 과 동일)."""
+    mid = (model_id or "").lower()
+    if "fable" in mid:
+        return 128000
+    if "claude-sonnet-5" in mid or "claude-5-sonnet" in mid:
+        return 128000
+    if "claude-opus-5" in mid or "claude-5-opus" in mid:
+        return 128000
+    if "claude-opus-4-6" in mid or "claude-opus-4-7" in mid:
         return 128000
     if "claude-opus-4-5" in mid:
         return 64000
     if "claude-opus-4" in mid or "claude-4-opus" in mid:
-        return 128000
+        return 32000
     if "claude-sonnet-4" in mid or "claude-4-sonnet" in mid or "claude-haiku-4" in mid:
         return 64000
     return 8192
@@ -1225,6 +1248,75 @@ def ensure_log_pipeline() -> Dict[str, str]:
     return {"stream": LOG_STREAM, "stream_arn": stream_arn}
 
 
+def ensure_gateway_body_log_catalog() -> Dict[str, str]:
+    """AWSome AI Gateway 본문 로그 S3 를 Athena 로 읽기 위한 Glue 테이블(+설정).
+
+    버킷·Firehose 는 Gateway Terraform(`enable_body_logging`)이 만든다. 여기서는 읽기 카탈로그만.
+    파티션은 쓰지 않는다 — 경로는 provider=/client=/dt= 이지만 client 값이 동적이다.
+    조회 SQL 이 `"$path" LIKE '%/dt=YYYY-MM-DD/%'` 로 날짜를 좁힌다.
+    """
+    bucket = gateway_body_log_bucket()
+    logger.info("[gateway-body-logs] Glue table %s.%s → s3://%s/", LOG_GLUE_DB, GATEWAY_BODY_LOG_TABLE, bucket)
+    try:
+        glue.create_database(DatabaseInput={"Name": LOG_GLUE_DB, "Description": f"{project_name} request logs"})
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "AlreadyExistsException":
+            raise
+
+    # 스칼라 메타만 Glue 에 올린다. request_body/response_body 는 nested JSON 이라
+    # SerDe 가 깨지기 쉽고 SSE 전문은 커서도 크다 → 목록은 Athena, 전문은 S3 detail API.
+    cols = [
+        ("request_id", "string"), ("provider", "string"), ("client", "string"),
+        ("model_alias", "string"), ("status", "string"), ("is_streaming", "boolean"),
+        ("user_id", "string"), ("team_id", "string"), ("sso_subject", "string"),
+        ("bedrock_request_id", "string"),
+        ("requested_at", "string"), ("completed_at", "string"), ("date", "string"),
+        ("schema_version", "int"),
+    ]
+    table = {
+        "Name": GATEWAY_BODY_LOG_TABLE, "TableType": "EXTERNAL_TABLE",
+        "Parameters": {
+            "classification": "json", "EXTERNAL": "TRUE",
+            "compressionType": "gzip",
+            "transient_lastDdlTime": str(int(time.time())),
+        },
+        "StorageDescriptor": {
+            "Columns": [{"Name": n, "Type": t} for n, t in cols],
+            "Location": f"s3://{bucket}/",
+            "InputFormat": "org.apache.hadoop.mapred.TextInputFormat",
+            "OutputFormat": "org.apache.hadoop.hive.ql.io.HiveIgnoreKeyTextOutputFormat",
+            "SerdeInfo": {
+                "SerializationLibrary": "org.openx.data.jsonserde.JsonSerDe",
+                "Parameters": {"ignore.malformed.json": "true"},
+            },
+        },
+    }
+    try:
+        glue.create_table(DatabaseName=LOG_GLUE_DB, TableInput=table)
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "AlreadyExistsException":
+            raise
+        glue.update_table(DatabaseName=LOG_GLUE_DB, TableInput=table)
+
+    pool_id = load_config().get("gateway_cognito_user_pool_id") or GATEWAY_COGNITO_USER_POOL_ID
+    pool_region = load_config().get("gateway_cognito_region") or GATEWAY_COGNITO_REGION
+    save_config(
+        gateway_body_log_bucket=bucket,
+        gateway_body_log_region=GATEWAY_BODY_LOG_REGION,
+        gateway_body_log_glue_table=GATEWAY_BODY_LOG_TABLE,
+        gateway_cognito_user_pool_id=pool_id,
+        gateway_cognito_region=pool_region,
+        log_glue_database=LOG_GLUE_DB,
+        log_athena_workgroup=LOG_ATHENA_WORKGROUP,
+        log_retention_days=LOG_RETENTION_DAYS,
+    )
+    logger.info(
+        "✓ gateway-body-logs: s3://%s/ → Athena %s.%s (workgroup %s) · Cognito %s/%s",
+        bucket, LOG_GLUE_DB, GATEWAY_BODY_LOG_TABLE, LOG_ATHENA_WORKGROUP, pool_region, pool_id,
+    )
+    return {"bucket": bucket, "table": GATEWAY_BODY_LOG_TABLE}
+
+
 def ensure_session_secret() -> str:
     name = f"{project_name}/session-signing-key"
     try:
@@ -1363,11 +1455,26 @@ def create_ecs_roles(secret_arns: List[str]) -> Dict[str, str]:
              "Action": ["athena:StartQueryExecution", "athena:GetQueryExecution", "athena:GetQueryResults", "athena:StopQueryExecution"]},
             {"Sid": "LogCatalog", "Effect": "Allow", "Action": ["glue:GetDatabase", "glue:GetTable", "glue:GetPartitions"],
              "Resource": [f"arn:aws:glue:{region}:{account_id}:catalog", f"arn:aws:glue:{region}:{account_id}:database/{LOG_GLUE_DB}",
-                          f"arn:aws:glue:{region}:{account_id}:table/{LOG_GLUE_DB}/{LOG_GLUE_TABLE}"]},
+                          f"arn:aws:glue:{region}:{account_id}:table/{LOG_GLUE_DB}/{LOG_GLUE_TABLE}",
+                          f"arn:aws:glue:{region}:{account_id}:table/{LOG_GLUE_DB}/{GATEWAY_BODY_LOG_TABLE}"]},
             {"Sid": "LogRead", "Effect": "Allow", "Action": ["s3:GetObject"],
              "Resource": [f"arn:aws:s3:::{BUCKET_NAME}/logs/*", f"arn:aws:s3:::{BUCKET_NAME}/athena-results/*"]},
             {"Sid": "LogResultWrite", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetBucketLocation", "s3:ListBucket", "s3:AbortMultipartUpload"],
              "Resource": [f"arn:aws:s3:::{BUCKET_NAME}", f"arn:aws:s3:::{BUCKET_NAME}/athena-results/*"]},
+            # Gateway 본문 로그(읽기 전용). 버킷은 ap-northeast-2. Athena 가 cross-region 스캔한다.
+            {"Sid": "GatewayBodyLogRead", "Effect": "Allow",
+             "Action": ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+             "Resource": [
+                 f"arn:aws:s3:::{gateway_body_log_bucket()}",
+                 f"arn:aws:s3:::{gateway_body_log_bucket()}/*",
+             ]},
+            # 본문 로그의 sso_subject → 이메일 조인(Gateway Cognito User Pool)
+            {"Sid": "GatewayBodyLogCognito", "Effect": "Allow",
+             "Resource": [
+                 f"arn:aws:cognito-idp:{GATEWAY_COGNITO_REGION}:{account_id}:userpool/"
+                 f"{load_config().get('gateway_cognito_user_pool_id') or GATEWAY_COGNITO_USER_POOL_ID}"
+             ],
+             "Action": ["cognito-idp:ListUsers", "cognito-idp:AdminGetUser"]},
             # Playground 대화 저장소(사용자·agent 별 task 와 메시지). 목록은 Query 로만 읽으므로 Scan 은 주지 않는다
             {"Sid": "PlaygroundTable", "Effect": "Allow", "Resource": [f"arn:aws:dynamodb:{region}:{account_id}:table/{PLAYGROUND_DDB_TABLE}"],
              "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem", "dynamodb:Query"]},
@@ -1597,6 +1704,11 @@ def deploy_ecs(net: Dict[str, Any], alb: Dict[str, str], roles: Dict[str, str], 
         "STORAGE_BUCKET": BUCKET_NAME,
         "LOG_GLUE_DB": LOG_GLUE_DB, "LOG_GLUE_TABLE": LOG_GLUE_TABLE, "LOG_ATHENA_WORKGROUP": LOG_ATHENA_WORKGROUP,
         "LOG_RETENTION_DAYS": str(LOG_RETENTION_DAYS),                             # Skill zip 업로드 버킷
+        "LOG_GATEWAY_BODY_TABLE": GATEWAY_BODY_LOG_TABLE,
+        "GATEWAY_BODY_LOG_BUCKET": gateway_body_log_bucket(),
+        "GATEWAY_BODY_LOG_REGION": GATEWAY_BODY_LOG_REGION,
+        "GATEWAY_COGNITO_USER_POOL_ID": load_config().get("gateway_cognito_user_pool_id") or GATEWAY_COGNITO_USER_POOL_ID,
+        "GATEWAY_COGNITO_REGION": load_config().get("gateway_cognito_region") or GATEWAY_COGNITO_REGION,
         "PLAYGROUND_DDB_TABLE": PLAYGROUND_DDB_TABLE,              # Playground 대화(task) 저장소
         "REGISTRY_ID": load_config().get("registry_id", ""),
         "HARNESS_ARN": load_config().get("harness_arn", ""),
@@ -1789,6 +1901,8 @@ def main() -> None:
     ap.add_argument("--notifications-only", action="store_true", help="승인 요청 메일 알림만 구성하고 종료")
     ap.add_argument("--table-only", action="store_true", help="DynamoDB 저장소 테이블만 만들고 종료")
     ap.add_argument("--logs-only", action="store_true", help="MCP 요청 로그 파이프라인(Firehose·Glue·Athena)을 만들고 interceptor 에 반영한 뒤 종료")
+    ap.add_argument("--gateway-body-logs-only", action="store_true",
+                    help="Gateway 본문 로그 Athena 카탈로그(Glue)+task role IAM 만 갱신하고 종료")
     ap.add_argument("--storage-only", action="store_true", help="Skill zip 용 S3 버킷만 만들고 종료")
     ap.add_argument("--harness-only", action="store_true", help="MCP 테스트용 harness agent 만 생성하고 종료")
     ap.add_argument("--doc-sharing-only", action="store_true",
@@ -1815,6 +1929,30 @@ def main() -> None:
     if args.logs_only:
         ensure_log_pipeline()
         ensure_gateways()          # interceptor Lambda 에 LOG_STREAM·권한을 반영한다
+        return
+    if args.gateway_body_logs_only:
+        ensure_log_pipeline()      # workgroup·DB 가 있어야 한다
+        ensure_gateway_body_log_catalog()
+        secret_arn = ensure_session_secret()
+        gateway_secret_arn = ensure_gateway_secret()
+        create_ecs_roles([secret_arn] + ([gateway_secret_arn] if gateway_secret_arn else []))
+        logger.info("✓ gateway-body-logs catalog + task role IAM 갱신(서비스 재배포는 --image-only 또는 전체 설치)")
+        return
+    if args.image_only:
+        # 앱 코드/프론트 변경 반영: 이미지 빌드(또는 최신 재사용) 후 task env 포함 재배포
+        ensure_gateway_body_log_catalog()
+        secret_arn = ensure_session_secret()
+        gateway_secret_arn = ensure_gateway_secret()
+        roles = create_ecs_roles([secret_arn] + ([gateway_secret_arn] if gateway_secret_arn else []))
+        net = create_vpc()
+        alb = create_alb(net)
+        repo_uri = ensure_ecr()
+        image = latest_image(repo_uri) if args.skip_docker_build else build_and_push(repo_uri)
+        cfg = load_config()
+        origin = cfg.get("sharing_url") or f"https://{cfg.get('cloudfront_domain', '')}"
+        deploy_ecs(net, alb, roles, secret_arn, image, origin, gateway_secret_arn)
+        save_config(image=image)
+        logger.info("✓ image-only 재배포 완료: %s", image)
         return
     if args.doc_sharing_only:
         create_harness_role()
@@ -1852,6 +1990,7 @@ def main() -> None:
 
     ensure_harness()
     ensure_log_pipeline()      # interceptor Lambda 가 LOG_STREAM 을 알아야 하므로 gateway 보다 먼저
+    ensure_gateway_body_log_catalog()
     ensure_gateways()
     ensure_table()
     secret_arn = ensure_session_secret()
