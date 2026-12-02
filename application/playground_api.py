@@ -15,11 +15,11 @@ import threading
 import uuid
 from typing import Iterator
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import agent_test, auth, catalog, db, playground_store as store, usage
+from . import agent_create, agent_test, auth, catalog, db, mcp_token, playground_store as store, usage
 
 log = logging.getLogger("playground")
 router = APIRouter(prefix="/api/playground")
@@ -176,7 +176,7 @@ def _maybe_json(s):
 
 
 @router.post("/agents/{item_id}/tasks/{task_id}/chat")
-def chat(item_id: int, task_id: str, body: ChatIn, user: auth.User = Depends(auth.current_user)):
+def chat(item_id: int, task_id: str, body: ChatIn, request: Request, user: auth.User = Depends(auth.current_user)):
     it = usable_agent(item_id, user)
     _my_task(user, item_id, task_id)
     text = body.content.strip()
@@ -185,7 +185,11 @@ def chat(item_id: int, task_id: str, body: ChatIn, user: auth.User = Depends(aut
     history = _history(user, task_id, text)
     if sum(len(m["content"]) for m in history) > agent_test.MAX_CHARS:
         raise HTTPException(422, "대화가 너무 깁니다. 새 task 를 시작하세요")
-    src = agent_test.agent_events(it, history, task_id.ljust(33, "0"), user, with_system=False)
+    data = it.get("data") or {}
+    mcp_ids = list(data.get("mcp_ids") or [])
+    need_jwt = data.get("auth") == "JWT" or (mcp_ids and agent_create.mcp_needs_caller_jwt(mcp_ids, user))
+    rt = mcp_token.refresh_from_request(request) if need_jwt else None
+    src = agent_test.agent_events(it, history, task_id.ljust(33, "0"), user, with_system=False, refresh_token=rt)
 
     q: "queue.Queue[bytes | None]" = queue.Queue()
     stop = threading.Event()                          # 클라이언트가 끊거나 «중지» 를 누르면 켜진다

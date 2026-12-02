@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
-# Cognito 에 AI Portal MCP Gateway 사용자를 수동으로 만들고, 서버(gateway)별 사용 승인 그룹에 넣고, 토큰을 발급합니다.
-# (awsome-ai-gateway/add_user.sh 와 같은 방식. 포털이 하는 일을 손으로 하는 것입니다.)
+# Cognito 에 AI Portal MCP Gateway 용 **native(비-Entra) 사용자**를 수동으로 만들고,
+# 서버(gateway)별 사용 승인 그룹에 넣고, 토큰을 발급합니다.
+#
+# 사람 계정은 포털 Cognito Hosted UI → Entra ID 로그인으로 federated 사용자가 만들어집니다.
+# 이 스크립트는 서비스 계정·에이전트 등 Entra 없이 쓰는 계정용입니다.
+# Entra federated 사용자(Username=EntraID_…)에는 --token / AdminCreateUser 를 쓰지 마세요.
 #
 # 사용:
 #   ./add_user.sh user@example.com                       # 사용자를 만들고 기본 Gateway(us-east-1)의 사용 승인 그룹에 넣는다
 #   ./add_user.sh user@example.com --gateway us-east-1   # 어느 Gateway 의 사용 승인 그룹에 넣을지 지정
-#   ./add_user.sh user@example.com --token               # + 토큰 발급·출력
+#   ./add_user.sh user@example.com --token               # + 토큰 발급·출력 (native 사용자만)
 #   ./add_user.sh user@example.com --no-group            # 사용자만 만든다(어느 Gateway 도 못 쓴다)
 #   ./add_user.sh user@example.com --revoke us-east-1    # 사용 승인 취소(그룹 제거 + 리프레시 토큰 폐기)
 #   ./add_user.sh --list-groups
 #
 # 그룹은 인터셉터 기준입니다: 인터셉터(lambda-interceptor)는 토큰의 cognito:groups 에 `mcp:<gateway-id>` 가 있어야
 # 그 Gateway 호출을 허용합니다. 이 스크립트도 같은 이름 규칙(mcp:<gateway-id>)으로만 그룹을 다루며, 포털의 사용 승인과 같은 그룹입니다.
-# 관리자가 직접 쓰는 스크립트라서 만든 즉시 사용 승인이 됩니다(포털의 신청·승인 절차를 거치지 않습니다).
 #
 # 설정: application/config.json (installer.py 가 기록). 환경변수가 있으면 우선합니다.
 #   COGNITO_USER_POOL_ID, COGNITO_CLIENT_ID, COGNITO_REGION
 #
-# 신원 확인은 포털의 Google 로그인이 합니다. 이 스크립트는 그 사람을 Cognito 에 미리 만들어 둘 때 씁니다.
-# 비밀번호는 아무도 모르는 무작위 값으로 정하고 저장·출력하지 않습니다(로그인은 서버/스크립트가 관리자 인증으로만 합니다).
 # 토큰 출력에는 비밀(리프레시 토큰)이 들어 있으니 터미널 기록·화면 공유에 주의하세요.
 set -euo pipefail
 

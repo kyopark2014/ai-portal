@@ -16,7 +16,7 @@ import uuid
 from typing import Any, Iterator
 
 from botocore.config import Config
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -315,7 +315,7 @@ def _prepare(item_id: int, kind: str, body: McpChatIn, user: auth.User) -> tuple
         raise HTTPException(422, "대화가 너무 깁니다. 새 대화를 시작하세요")
     it = catalog.visible_item(item_id, user, kind)
     from . import usage
-    usage.require_test(it, user)                                       # IAM gateway 는 승인 없이, 그 외 MCP 는 사용 승인 뒤에만 harness 로 호출해 볼 수 있다
+    usage.require_test(it, user)                                       # Gateway(IAM·JWT)는 승인 없이, 그 외 MCP 는 사용 승인 뒤에만 harness 로 호출해 볼 수 있다
     arn = harness_arn()
     if not arn:
         raise HTTPException(503, "테스트용 harness 가 없습니다. `python installer.py --harness-only` 를 실행하세요")
@@ -323,7 +323,7 @@ def _prepare(item_id: int, kind: str, body: McpChatIn, user: auth.User) -> tuple
 
 
 @router.post("/mcp/{item_id}/chat")
-def chat(item_id: int, body: McpChatIn, user: auth.User = Depends(auth.current_user)):
+def chat(item_id: int, body: McpChatIn, request: Request, user: auth.User = Depends(auth.current_user)):
     it, arn, history = _prepare(item_id, "mcp", body, user)
     bearer = None
     d = it["data"] or {}
@@ -334,7 +334,7 @@ def chat(item_id: int, body: McpChatIn, user: auth.User = Depends(auth.current_u
             raise HTTPException(422, "승인 프로세스용 JWT Gateway 를 먼저 연결하세요")
         from . import mcp_token
         mcp_token.grant(user.email, gid)
-        bearer = mcp_token.issue(user.email)["access_token"]
+        bearer = mcp_token.issue(mcp_token.refresh_from_request(request))["access_token"]
     elif d.get("kind") == "runtime" and d.get("auth") != "JWT":
         try:
             aws.ensure_runtime_gateway_target(catalog.config_value("gateway_iam_id"), it["name"], d.get("endpoint", ""))
@@ -342,12 +342,12 @@ def chat(item_id: int, body: McpChatIn, user: auth.User = Depends(auth.current_u
             raise HTTPException(502, f"Gateway target 준비 실패: {str(e)[:300]}")
     elif d.get("kind") == "runtime":
         from . import mcp_token
-        bearer = mcp_token.issue(user.email)["access_token"]
+        bearer = mcp_token.issue(mcp_token.refresh_from_request(request))["access_token"]
     if d.get("kind") == "gateway" and d.get("authorizer") == "CUSTOM_JWT":
         from . import mcp_token
         gid = it["data"].get("gateway_id", "")
         mcp_token.grant(user.email, gid)                              # 사용 승인된 사람(또는 소유자)만 여기까지 온다 → 그룹을 맞춘다
-        bearer = mcp_token.issue(user.email)["access_token"]          # 이 요청에만 쓸 토큰(저장·로그하지 않는다)
+        bearer = mcp_token.issue(mcp_token.refresh_from_request(request))["access_token"]
     return _stream_harness(arn, user, body.session_id, history, system=catalog.harness_system_prompt(user, body.prompt_id),
                            tools=[tool_for(it, bearer)])
 

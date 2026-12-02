@@ -5,6 +5,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT=8501
 cd "$ROOT"
 [ -f .env ] && { set -a; . ./.env; set +a; }
+# Cognito redirect_uri / PKCE 쿠키는 이 오리진과 같아야 한다. .env 에 배포 URL 이 있어도 로컬은 localhost 로 고정.
+export PORTAL_ORIGIN="http://localhost:${PORT}"
+export COOKIE_SECURE="${COOKIE_SECURE:-0}"
 
 echo "==> Frontend build"
 (cd application/web && npm install && npm run build)

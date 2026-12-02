@@ -2,9 +2,9 @@
 
   - 신청은 **등록이 끝난 MCP/Agent**(Registry 상태 APPROVED)에만 할 수 있다.
   - 승인은 관리자 또는 그 record 의 reviewer 가 한다(등록 승인과 같은 사람들). 소유자도 예외 없이 신청해서 승인을 받아야 쓸 수 있다.
-  - 예외: **IAM 기반 MCP**(IAM Gateway, 승인 프로세스 없는 IAM runtime 예: korea_weather)는 사용 신청 없이
-    Registry 등록만 되면 «사용 가능»이다(포털 harness 역할의 SigV4 로 호출).
-  - JWT Gateway·승인 필요 runtime·직접 등록 MCP·Agent 는 사용 승인을 받은 사람만 실제로 호출할 수 있다.
+  - 예외: **Gateway MCP**(IAM·JWT)만 사용 신청 없이 Registry 등록만 되면 «사용 가능»이다.
+    JWT Gateway 는 Cognito 로그인(JWT)이 곧 사용 자격이다.
+  - **모든 runtime MCP**·직접 등록 MCP·Agent 는 사용 승인을 받은 사람만 실제로 호출할 수 있다.
   - Auto-review 가 켜져 있으면 신청 즉시 승인된다(사유에 [auto-review] 표시).
 """
 from __future__ import annotations
@@ -25,7 +25,7 @@ UsageKind = Literal["mcp", "agent"]
 
 
 def usage_free(item: dict) -> bool:
-    """사용 신청 없이 쓸 수 있는가. IAM Gateway · 승인 프로세스 없는 IAM runtime MCP."""
+    """사용 신청 없이 쓸 수 있는가. IAM/JWT Gateway MCP 만(모든 runtime 은 신청 필요)."""
     return item.get("kind") == "mcp" and test_without_approval(item)
 
 
@@ -55,7 +55,7 @@ def _gateway_id(item: dict) -> str:
 
 def sync_approved_users(item: dict) -> None:
     """항목별 data.approved_users 를 USAGE# 승인 기록에서 다시 계산한다.
-    인터셉터는 tools/call target 이 승인 필요 runtime 이면 그 MCP 목록만, 아니면 gateway 목록을 본다."""
+    인터셉터는 승인 필요 runtime target 의 목록만 본다(JWT Gateway 자체는 사용 신청이 없다)."""
     mine = sorted(r["email"] for r in db.list_usage_requests(status="APPROVED", item_id=item["id"]))
     cur = db.get_item(item["id"])
     if cur is not None and (cur.get("data") or {}).get("approved_users") != mine:
@@ -63,7 +63,8 @@ def sync_approved_users(item: dict) -> None:
 
 
 def sync_group(item: dict, email: str, approved: bool) -> str:
-    """Gateway MCP 의 사용 승인을 Cognito 그룹에 반영한다(승인=추가, 취소·거절=제거+리프레시 토큰 폐기).
+    """승인 필요 runtime 등 Gateway 에 묶인 항목의 사용 승인을 Cognito 그룹에 반영한다.
+    (JWT Gateway 자체는 usage_free 라 이 경로로 오지 않는다. 토큰 발급 시 grant 는 mcp_token 이 한다.)
     Cognito 를 쓸 수 없거나 실패해도 포털의 승인 기록은 그대로 두고, 실패 이유를 문자열로 돌려준다('' 이면 성공/해당 없음)."""
     gid = _gateway_id(item)
     if not gid:
@@ -82,7 +83,7 @@ def sync_group(item: dict, email: str, approved: bool) -> str:
 
 def can_use(item: dict, user: auth.User) -> bool:
     """이 사용자가 이 항목을 실제로 호출해도 되는가.
-    Registry APPROVED 필수. IAM MCP 는 신청 없이 True. 그 외 MCP·Agent 는 사용 승인 필요."""
+    Registry APPROVED 필수. Gateway 는 신청 없이 True. runtime·직접 등록 MCP·Agent 는 사용 승인 필요."""
     if item["kind"] not in USAGE_KINDS:
         return True
     if item.get("registry_status") != "APPROVED":
@@ -94,19 +95,17 @@ def can_use(item: dict, user: auth.User) -> bool:
 
 
 def test_without_approval(item: dict) -> bool:
-    """사용 승인 없이 포털에서 테스트·사용할 수 있는가. IAM 인증은 포털(harness)의 IAM 역할로 호출하므로 승인이 필요 없다.
-    JWT 는 접속한 사용자의 Cognito 토큰으로, 직접 등록한 MCP 는 사용자가 넣은 헤더로 호출하므로 승인 뒤에만 쓸 수 있다.
-    runtime 이 승인 프로세스(JWT Gateway)에 묶여 있으면 Gateway 인터셉터가 승인을 보므로 승인 뒤에만 쓴다.
+    """사용 승인 없이 포털에서 테스트·사용할 수 있는가.
+    Gateway(IAM·JWT)만 Registry 등록만으로 충분하다. 모든 runtime MCP·직접 등록 MCP 는 승인 뒤에만 쓴다.
     Agent 는 테스트만 예외(IAM 은 승인 전 테스트 가능)이고, «사용 가능» 배지·Playground 는 여전히 사용 승인이 필요하다."""
     d = item.get("data") or {}
     if item["kind"] == "agent":
         return d.get("auth") != "JWT"
     if item["kind"] != "mcp":
         return True
-    if d.get("kind") == "runtime" and d.get("approval_required"):
+    if d.get("kind") == "runtime":
         return False
-    return ((d.get("kind") == "gateway" and d.get("authorizer") == "AWS_IAM")
-            or (d.get("kind") == "runtime" and d.get("auth") != "JWT"))
+    return d.get("kind") == "gateway" and d.get("authorizer") in ("AWS_IAM", "CUSTOM_JWT")
 
 
 def require_test(item: dict, user: auth.User) -> None:
@@ -120,7 +119,7 @@ def require_use(item: dict, user: auth.User) -> None:
 
 
 def state_for(item: dict, user: auth.User) -> dict:
-    """화면용: 이 사용자의 사용 상태. 등록이 끝나지 않았으면 신청할 수 없다. IAM MCP 는 usage_free."""
+    """화면용: 이 사용자의 사용 상태. 등록이 끝나지 않았으면 신청할 수 없다. Gateway 만 usage_free."""
     registered = item["registry_status"] == "APPROVED"
     if item["kind"] not in USAGE_KINDS:
         return {"applicable": False}
@@ -166,7 +165,7 @@ def request_usage(kind: UsageKind, item_id: int, user: auth.User = Depends(auth.
     if it["registry_status"] != "APPROVED":
         raise HTTPException(409, f"등록이 완료된 {label} 에만 사용 신청할 수 있습니다")
     if usage_free(it):
-        raise HTTPException(409, f"이 {label} 는 사용 신청이 필요 없습니다(IAM)")
+        raise HTTPException(409, f"이 {label} 는 사용 신청이 필요 없습니다(Gateway)")
     cur = db.get_usage_request(it["id"], user.email)
     if cur and cur["status"] == "PENDING":
         raise HTTPException(409, "이미 사용 신청 중입니다")

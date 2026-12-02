@@ -1,6 +1,23 @@
 export type Role = "admin" | "user";
 export interface User { email: string; name: string; picture: string; role: Role; can_review?: boolean; reviewing?: number }
-export interface PublicConfig { googleClientId: string; projectName: string; cognitoClientId?: string; cognitoDomain?: string }
+export interface PublicConfig {
+  projectName: string;
+  authProvider?: string;
+  cognitoClientId?: string;
+  cognitoDomain?: string;
+  loginPath?: string;
+}
+
+/** Cognito Hosted UI → Entra ID. 세션 만료(401) 시 여기로 보낸다. */
+export const LOGIN_PATH = "/api/auth/login";
+let loginRedirecting = false;
+
+/** API 401이면 Entra 로그인으로 보낸다. 초기 /api/me 실패는 call() 이라 여기 안 탄다. */
+export function redirectToLogin() {
+  if (loginRedirecting || typeof location === "undefined") return;
+  loginRedirecting = true;
+  location.href = LOGIN_PATH;
+}
 
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin", ...init });
@@ -10,11 +27,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const getConfig = () => call<PublicConfig>("/api/config");
 export const getMe = () => call<User>("/api/me");
-export const loginWithGoogle = (credential: string) =>
-  call<User>("/api/auth/google", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ credential }),
-  });
-export const logout = () => call<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
+export const logout = () => call<{ ok: boolean; logoutUrl?: string }>("/api/auth/logout", { method: "POST" });
 
 // ── catalog ──
 export type Kind = "prompt" | "mcp" | "agent" | "skill";
@@ -28,11 +41,22 @@ export interface RegistryInfo { registry_id: string; name: string; status: strin
 const json = (method: string, body?: unknown): RequestInit => ({
   method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body),
 });
+
+async function readError(res: Response): Promise<string> {
+  let msg = `HTTP ${res.status}`;
+  try {
+    const b = await res.json();
+    if (typeof b.detail === "string") msg = b.detail;
+    else if (b.detail) msg = b.detail.map((d: any) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; ");
+  } catch { /* */ }
+  return msg;
+}
+
 async function callErr<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, { credentials: "same-origin", ...init });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try { const b = await res.json(); if (typeof b.detail === "string") msg = b.detail; else if (b.detail) msg = b.detail.map((d: any) => `${(d.loc || []).slice(1).join(".")}: ${d.msg}`).join("; "); } catch { /* */ }
+    const msg = await readError(res);
+    if (res.status === 401) redirectToLogin();
     throw Object.assign(new Error(msg), { status: res.status });
   }
   return res.json() as Promise<T>;
@@ -48,10 +72,26 @@ export const updatePrompt = (id: number, body: unknown) => callErr<Item>(`/api/p
 export const refreshPrompt = (id: number) => callErr<Item>(`/api/prompts/${id}/refresh`, json("POST"));
 export const testMcp = (id: number) => callErr<{ status: number; tools_status: number; body: string }>(`/api/mcp/${id}/test`, json("POST"));
 export const setDescription = (kind: Kind, id: number, description: string) => callErr<Item>(`/api/catalog/${kind}/${id}/description`, json("PATCH", { description }));
-export const remove = (kind: Kind, id: number) => callErr<{ ok: boolean }>(`/api/catalog/${kind}/${id}`, json("DELETE"));
+export const remove = (kind: Kind, id: number) => callErr<{ ok: boolean; deleted?: string[] }>(`/api/catalog/${kind}/${id}`, json("DELETE"));
+export interface GatewayTarget { name: string; target_id: string; status: string }
+export const listMcpGatewayTargets = (id: number) =>
+  callErr<{ gateway_id: string; region: string; targets: GatewayTarget[] }>(`/api/catalog/mcp/${id}/targets`);
+/** Gateway 삭제 확인창 본문: target 목록을 한 줄씩 보여 준다. */
+export function gatewayDeleteLines(targets: GatewayTarget[], opts: { registry?: boolean } = {}): string[] {
+  const lines = ["AgentCore Gateway와 아래 target이 AWS에서 함께 삭제됩니다."];
+  if (targets.length === 0) lines.push("연결된 target이 없습니다.");
+  else {
+    lines.push(`함께 삭제되는 target (${targets.length}):`);
+    for (const t of targets) lines.push(`· ${t.name}${t.status ? ` · ${t.status}` : ""}`);
+  }
+  if (opts.registry) lines.push("Agent Registry의 record도 함께 삭제됩니다.");
+  lines.push("이 작업은 되돌릴 수 없습니다.");
+  return lines;
+}
 export const getSync = () => callErr<{ running: boolean; last: number | null; error: string; added: Record<string, number> }>("/api/sync");
 export const syncNow = () => callErr<{ started: boolean }>("/api/sync", json("POST"));
-export const registerItem = (kind: Kind, id: number) => callErr<Item>(`/api/catalog/${kind}/${id}/register`, json("POST"));
+export const registerItem = (kind: Kind, id: number, body?: { gateway_item_id?: number }) =>
+  callErr<Item>(`/api/catalog/${kind}/${id}/register`, json("POST", body ?? {}));
 export const agentStatus = (id: number) => callErr<Item>(`/api/catalog/agent/${id}/status`, json("POST"));
 export const refreshRegistry = (kind: Kind, id: number) => callErr<Item & { registry_reason: string }>(`/api/catalog/${kind}/${id}/registry/refresh`, json("POST"));
 export const submitRegistry = (kind: Kind, id: number) => callErr<Item>(`/api/catalog/${kind}/${id}/registry/submit`, json("POST"));
@@ -71,8 +111,8 @@ export async function streamChat(
 ) {
   const res = await fetch("/api/chat", { ...json("POST", body), credentials: "same-origin", signal });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try { const b = await res.json(); if (typeof b.detail === "string") msg = b.detail; } catch { /* */ }
+    const msg = await readError(res);
+    if (res.status === 401) redirectToLogin();
     throw new Error(msg);
   }
   const reader = res.body!.getReader(); const dec = new TextDecoder(); let buf = "";
@@ -132,8 +172,8 @@ export async function streamMcpChat(
 ) {
   const res = await fetch(`/api/${path}/${id}/chat`, { ...json("POST", body), credentials: "same-origin", signal });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try { const b = await res.json(); if (typeof b.detail === "string") msg = b.detail; } catch { /* */ }
+    const msg = await readError(res);
+    if (res.status === 401) redirectToLogin();
     throw new Error(msg);
   }
   const reader = res.body!.getReader(); const dec = new TextDecoder(); let buf = "";
@@ -155,8 +195,8 @@ export async function streamAgentChat(
 ) {
   const res = await fetch(`/api/agents/${id}/chat`, { ...json("POST", body), credentials: "same-origin", signal });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try { const b = await res.json(); if (typeof b.detail === "string") msg = b.detail; } catch { /* */ }
+    const msg = await readError(res);
+    if (res.status === 401) redirectToLogin();
     throw new Error(msg);
   }
   const reader = res.body!.getReader(); const dec = new TextDecoder(); let buf = "";
@@ -240,7 +280,8 @@ export const createAgent = (body: AgentCreateBody) => callErr<Item & { registry_
 /** 에이전트 생성용 MCP(승인 필요 runtime 제외, Gateway 는 data.targets 포함). */
 export const getAgentMcps = () => callErr<{ items: Item[] }>("/api/agents/mcps").then((r) => r.items);
 
-// ── runtime MCP 승인 프로세스 / JWT Gateway ──
+// ── runtime MCP 승인 프로세스 / Gateway target 등록 ──
+export const listGateways = () => callErr<{ items: Item[] }>("/api/gateways").then((r) => r.items);
 export const listJwtGateways = () => callErr<{ items: Item[] }>("/api/gateways/jwt").then((r) => r.items);
 export const createGateway = (body: { name: string; description?: string }) =>
   callErr<Item>("/api/gateways", json("POST", body));

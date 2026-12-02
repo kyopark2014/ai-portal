@@ -181,7 +181,8 @@ def test_internal_harness_runtimes_are_not_synced(env, monkeypatch):
 def test_jwt_harness_is_called_with_users_bearer_token(env, monkeypatch):
     from application import mcp_token
     seen = {}
-    monkeypatch.setattr(mcp_token, "issue", lambda email: {"access_token": "TOK-" + email})
+    monkeypatch.setattr(mcp_token, "refresh_from_request", lambda req: "rt")
+    monkeypatch.setattr(mcp_token, "issue", lambda rt: {"access_token": "TOK-a@x.com"})
     monkeypatch.setattr(aws, "get_harness", lambda hid: {"status": "READY"})
     monkeypatch.setattr(agent_test, "_harness_events",
                         lambda arn, history, user, session, system=None, bearer=None, tools=None, skills=None:
@@ -206,7 +207,8 @@ def test_jwt_gateway_mcp_injected_as_remote_mcp_on_invoke(env, monkeypatch):
     db.update_item(mid, registry_id="REG", registry_record_id="recGwJwt01", registry_status="APPROVED")
     db.put_usage_request(mid, "a@x.com", "PENDING"); db.put_usage_request(mid, "a@x.com", "APPROVED", decided_by="t")
     monkeypatch.setattr(mcp_token, "grant", lambda email, gid: granted.append((email, gid)))
-    monkeypatch.setattr(mcp_token, "issue", lambda email: {"access_token": "TOK-" + email})
+    monkeypatch.setattr(mcp_token, "refresh_from_request", lambda req: "rt")
+    monkeypatch.setattr(mcp_token, "issue", lambda rt: {"access_token": "TOK-a@x.com"})
     monkeypatch.setattr(aws, "get_harness", lambda hid: {"status": "READY"})
     monkeypatch.setattr(agent_test, "_harness_events",
                         lambda arn, history, user, session, system=None, bearer=None, tools=None, skills=None:

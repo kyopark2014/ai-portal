@@ -76,7 +76,7 @@ def test_installer_gateway_params_match_the_api_model():
     consts = src[src.index("def gateway_name"):src.index("def _package_lambda_zip")]
     gp = src[src.index("def gateway_params"):src.index("def _wait(")]
     cg = src[src.index("COGNITO_REGION = "):src.index("def ensure_cognito")]
-    exec("project_name='ai-portal'; region='us-west-2'; account_id='123456789012'\nfrom typing import *\n" + consts + gp + cg, ns)
+    exec("project_name='ai-portal'; region='us-west-2'; account_id='123456789012'\nfrom typing import *\nimport subprocess\nfrom pathlib import Path\n" + consts + gp + cg, ns)
     model = botocore.session.get_session().create_client("bedrock-agentcore-control", region_name="us-west-2").meta.service_model
     # IAM websearch gateway
     iam = ns["gateway_params"]("arn:aws:iam::1:role/r", "arn:aws:lambda:us-west-2:1:function:f", ns["WEBSEARCH_GATEWAY_NAME"])
@@ -142,7 +142,7 @@ def test_logs_the_whole_context_but_redacts_credential_like_values(lam, caplog):
     assert "AKIASECRET" not in text and "TOK123" not in text and text.count("<redacted>") == 2
 
 
-# ── 승인 검사(JWT 인증 gateway): 토큰의 사용자가 이 MCP 의 사용 승인(포털 기록)을 지금 가지고 있어야 한다 ──
+# ── 승인 검사(JWT 인증 gateway): JWT 신원만으로 기본 경로 허용, 승인 필요 runtime target 만 approved_users 검사 ──
 GW_ID = "gw-ai-portal-us-east-1-exhuakgukh"
 ITEM = 55
 EMAIL = "user@x.com"
@@ -225,55 +225,54 @@ def aws(lam, monkeypatch):
     return make
 
 
-def test_user_listed_in_the_mcp_items_approved_users_passes(lam, aws):
-    fake = aws(approved=[EMAIL, "b@x.com"])
+def test_jwt_identity_alone_allows_gateway_default_paths(lam, aws):
+    """JWT Gateway 는 사용 신청이 없다 — Cognito 이메일만 알면 tools/list·기본 target 호출이 통과한다."""
+    fake = aws(approved=[])
     assert not blocked(lam.handler(jreq(jwt()), None))
-    assert ("get_item", "ITEM#mcp", f"{ITEM:010d}") in fake.calls                  # 토큰의 사용자 → 이메일 → 그 MCP 항목의 승인자 목록
+    assert not blocked(lam.handler(jreq(jwt(), method="tools/call", name="knowledge-mcp___search", arguments={}), None))
+    assert ("cognito", "user-sub-1") in fake.calls
 
 
-def test_user_not_in_the_approved_list_is_rejected_even_if_others_are(lam, aws):
-    aws(approved=["someone-else@x.com"])                                             # 다른 사람만 승인됨(한 사람의 승인이 다른 사람에게 번지지 않는다)
-    out = lam.handler(jreq(jwt(), method="tools/call", name="x", arguments={}), None)
+def test_bound_runtime_without_approval_is_rejected(lam, aws):
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["someone-else@x.com"]}])
+    out = lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={}), None)
     assert blocked(out)
     body = out["mcp"]["transformedGatewayResponse"]["body"]
     assert body["id"] == 5 and body["error"]["message"].startswith("이 MCP 서버의 사용이 승인되지 않았습니다")
     assert out["mcp"]["transformedGatewayResponse"]["statusCode"] == 200
 
 
-def test_bound_runtime_target_requires_that_runtime_approval_not_just_gateway(lam, aws):
-    """gw-ai-portal 사용 승인만으로는 hr-advisor tools/call 이 통과하면 안 된다."""
-    aws(approved=[EMAIL], runtimes=[{"name": "hr_advisor", "approved": ["e2npark@gmail.com"]}])
+def test_bound_runtime_target_requires_that_runtime_approval(lam, aws):
+    """gateway JWT 만으로는 hr-advisor tools/call 이 통과하면 안 된다. knowledge-mcp·list 는 JWT 만으로 OK."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["e2npark@gmail.com"]}])
     assert blocked(lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={"q": "x"}), None))
     assert not blocked(lam.handler(jreq(jwt(), method="tools/call", name="knowledge-mcp___search", arguments={}), None))
-    assert not blocked(lam.handler(jreq(jwt(), method="tools/list"), None))           # gateway 승인이 있으면 목록 OK
-    # runtime 승인이 있으면 그 target 호출은 통과(gateway 승인 없어도)
+    assert not blocked(lam.handler(jreq(jwt(), method="tools/list"), None))
     aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
     assert not blocked(lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={}), None))
-    assert blocked(lam.handler(jreq(jwt(), method="tools/call", name="knowledge-mcp___search", arguments={}), None))
-    assert not blocked(lam.handler(jreq(jwt(), method="tools/list"), None))           # runtime 만 승인돼도 목록은 허용
+    assert not blocked(lam.handler(jreq(jwt(), method="tools/call", name="knowledge-mcp___search", arguments={}), None))
 
 
-def test_missing_or_empty_approved_list_rejects_everyone_but_the_owner(lam, aws):
-    for lst in (None, []):
-        aws(approved=lst); assert blocked(lam.handler(jreq(jwt()), None)), lst
+def test_gateway_approved_users_list_is_irrelevant(lam, aws):
+    """JWT Gateway 의 approved_users 는 더 이상 인가에 쓰이지 않는다."""
+    for lst in (None, [], ["someone-else@x.com"]):
+        aws(approved=lst)
+        assert not blocked(lam.handler(jreq(jwt()), None)), lst
 
 
 def test_cognito_group_in_the_token_or_pool_is_irrelevant(lam, aws):
-    aws(approved=[])
-    assert blocked(lam.handler(jreq(jwt(**{"cognito:groups": [f"mcp:{GW_ID}"]})), None))
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": []}])
+    assert not blocked(lam.handler(jreq(jwt(**{"cognito:groups": [f"mcp:{GW_ID}"]})), None))  # list OK
+    assert blocked(lam.handler(jreq(jwt(**{"cognito:groups": [f"mcp:{GW_ID}"]}),
+                                    method="tools/call", name="hr-advisor___sql", arguments={}), None))
 
 
-def test_mcp_owner_is_blocked_without_an_approval(lam, aws):
-    aws(approved=[], owner=EMAIL)                                           # 소유자도 사용 승인이 있어야 통과한다
-    assert blocked(lam.handler(jreq(jwt()), None))
-    aws(approved=[EMAIL], owner=EMAIL)
-    assert not blocked(lam.handler(jreq(jwt()), None))
-
-
-def test_approval_is_per_server(lam, aws):
-    aws(approved=[EMAIL])
-    other = "gw-other-111111"
-    assert blocked(lam.handler(jreq(jwt(), host=f"{other}.gateway.bedrock-agentcore.us-east-1.amazonaws.com"), None))   # 포털에 없는 gateway
+def test_mcp_owner_still_needs_runtime_approval(lam, aws):
+    aws(approved=[], owner=EMAIL, runtimes=[{"name": "hr_advisor", "approved": []}])
+    assert not blocked(lam.handler(jreq(jwt()), None))                                  # gateway 기본 경로는 OK
+    assert blocked(lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={}), None))
+    aws(approved=[], owner=EMAIL, runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
+    assert not blocked(lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={}), None))
 
 
 def test_lookup_failure_or_unknown_email_is_rejected_fail_closed(lam, aws):
@@ -282,12 +281,13 @@ def test_lookup_failure_or_unknown_email_is_rejected_fail_closed(lam, aws):
 
 
 def test_connection_handshake_is_not_blocked_and_does_not_query(lam, aws):
-    fake = aws(approved=[])
+    fake = aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": []}])
     for m in ("initialize", "notifications/initialized", "ping"):
         assert not blocked(lam.handler(jreq(jwt(), method=m), None)), m
     assert fake.calls == []
-    for m in ("tools/list", "tools/call", "resources/list", "prompts/get"):
-        assert blocked(lam.handler(jreq(jwt(), method=m), None)), m
+    assert not blocked(lam.handler(jreq(jwt(), method="tools/list"), None))
+    assert not blocked(lam.handler(jreq(jwt(), method="resources/list"), None))
+    assert blocked(lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={}), None))
 
 
 def test_missing_or_garbage_token_is_rejected_fail_closed(lam, aws):
@@ -324,23 +324,23 @@ def _tool(name, desc=""):
 
 
 def test_tools_list_response_hides_unapproved_targets(lam, aws):
-    """gateway 승인만 있으면 기본 target 은 보이고, 미승인 runtime target 은 목록에서 빠진다."""
-    aws(approved=[EMAIL], runtimes=[{"name": "hr_advisor", "approved": ["other@x.com"]}])
+    """JWT 만으로 기본 target 은 보이고, 미승인 runtime target 은 목록에서 빠진다."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["other@x.com"]}])
     tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql"), _tool("hr-advisor___ping")]
     out = lam.handler(jlist_resp(jwt(), tools), None)["mcp"]["transformedGatewayResponse"]["body"]
     assert [t["name"] for t in out["result"]["tools"]] == ["knowledge-mcp___search"]
 
 
-def test_tools_list_response_shows_only_approved_runtime_when_gateway_not_approved(lam, aws):
-    """runtime 승인만 있으면 그 target tool 만 보이고 gateway 기본 tool 은 숨긴다."""
+def test_tools_list_response_shows_default_and_approved_runtime(lam, aws):
+    """runtime 승인이 있으면 그 target 과 gateway 기본 tool 이 함께 보인다."""
     aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
     tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql"), _tool("other-mcp___x")]
     out = lam.handler(jlist_resp(jwt(), tools), None)["mcp"]["transformedGatewayResponse"]["body"]
-    assert [t["name"] for t in out["result"]["tools"]] == ["hr-advisor___sql"]
+    assert [t["name"] for t in out["result"]["tools"]] == ["knowledge-mcp___search", "hr-advisor___sql", "other-mcp___x"]
 
 
-def test_tools_list_response_keeps_all_when_user_has_gateway_and_runtime(lam, aws):
-    aws(approved=[EMAIL], runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
+def test_tools_list_response_keeps_all_when_user_has_runtime_approval(lam, aws):
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
     tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql")]
     out = lam.handler(jlist_resp(jwt(), tools), None)["mcp"]["transformedGatewayResponse"]["body"]
     assert [t["name"] for t in out["result"]["tools"]] == ["knowledge-mcp___search", "hr-advisor___sql"]
@@ -370,13 +370,14 @@ def test_the_token_never_reaches_the_logs(lam, aws, caplog):
     assert "SIGNATURE-DO-NOT-LOG" not in text and "TOP-SECRET-VALUE" not in text and "Bearer" not in text
 
 
-def test_new_approval_is_seen_without_waiting_for_a_cache(lam, aws):
-    fake = aws(approved=[])
-    assert blocked(lam.handler(jreq(jwt()), None))
-    fake.approved = [EMAIL]                                                          # 포털이 승인자 목록에 추가
-    assert not blocked(lam.handler(jreq(jwt()), None))
-    fake.approved = []                                                               # 취소
-    assert blocked(lam.handler(jreq(jwt()), None))
+def test_new_runtime_approval_is_seen_without_waiting_for_a_cache(lam, aws):
+    fake = aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": []}])
+    call = dict(method="tools/call", name="hr-advisor___sql", arguments={})
+    assert blocked(lam.handler(jreq(jwt(), **call), None))
+    fake.runtimes[0]["approved"] = [EMAIL]                                           # 포털이 runtime 승인자 목록에 추가
+    assert not blocked(lam.handler(jreq(jwt(), **call), None))
+    fake.runtimes[0]["approved"] = []                                                # 취소
+    assert blocked(lam.handler(jreq(jwt(), **call), None))
 
 
 # ── 요청 로그(Firehose) ──
@@ -417,12 +418,13 @@ def test_log_row_never_has_headers_or_response_body_and_scrubs_credentials(lam, 
     assert json.loads(fh.rows[0][1]["arguments"])["ok"] == "hello"        # 나머지 값은 그대로 남는다
 
 
-def test_blocked_request_is_logged_with_reason_and_email(lam, fh, monkeypatch):
-    monkeypatch.setattr(lam, "_email", lambda claims: "bad@x.com")
-    out = lam.handler(jreq(jwt(), method="tools/call", name="s___t", arguments={"a": 1}), None)
+def test_blocked_request_is_logged_with_reason_and_email(lam, fh, aws):
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": []}])
+    lam._clients["firehose"] = fh                                          # aws() 가 _clients 를 갈아끼우므로 다시 붙인다
+    out = lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={"a": 1}), None)
     assert blocked(out)
     row = fh.rows[0][1]
-    assert row["blocked"] is True and row["user_email"] == "bad@x.com" and row["auth"] == "jwt" and row["block_reason"]
+    assert row["blocked"] is True and row["user_email"] == EMAIL and row["auth"] == "jwt" and row["block_reason"]
     assert row["target"] == GW_ID                                          # Host 헤더에서
     assert "SIGNATURE-DO-NOT-LOG" not in json.dumps(row)
 

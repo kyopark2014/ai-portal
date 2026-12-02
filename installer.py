@@ -11,7 +11,7 @@
   7. ECS Fargate         cluster / task / service (desired=1)
   8. CloudFront          https 진입점 (*.cloudfront.net)
   +  Harness agent       `ai_portal` (MCP 테스트용. AgentCore Harness + 전용 실행 역할)
-  +  HR Advisor          Aurora DB + MCP Runtime → `gw-ai-portal` target (`runtime/installer_hr.py`)
+  +  HR Advisor          Aurora DB + `runtime/hr-advisor/installer.py` → `gw-ai-portal` target
 
 사용:
   python installer.py --registry-only       # Registry 만 생성
@@ -27,6 +27,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import importlib.util
 import json
 import logging
 import os
@@ -37,7 +39,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import boto3
 from botocore.exceptions import ClientError
@@ -73,9 +75,25 @@ glue = session.client("glue")
 athena = session.client("athena")
 agentcore = session.client("bedrock-agentcore-control")   # harness / gateway / runtime
 agent_registry = session.client("agent-registry-control")  # Registry (구 bedrock-agentcore Registry 네임스페이스는 2026-10-30 종료)
+rds = session.client("rds")
+rds_data = session.client("rds-data")
 
 TAGS = [{"Key": "Project", "Value": project_name}]
 BUCKET_NAME = f"storage-for-{project_name}-{account_id}-{region}"    # agentic-work 와 같은 규칙
+
+# HR Advisor (Aurora + runtime/hr-advisor MCP)
+HR_MCP_DIR = ROOT / "runtime" / "hr-advisor"
+HR_CONFIG_PATH = HR_MCP_DIR / "config.json"
+HR_CSV_PATH = HR_MCP_DIR / "hr_data_sample.csv"
+HR_DB_CLUSTER_ID = f"{project_name}-hr"
+HR_DB_INSTANCE_ID = f"{project_name}-hr-instance"
+HR_DB_NAME = "hrdb"
+HR_DB_MASTER_USER = "hradmin"
+HR_DB_SUBNET_GROUP = f"{project_name}-hr-subnet"
+HR_DB_SG_NAME = f"hr-aurora-for-{project_name}"
+HR_GATEWAY_TARGET_NAME = "hr-advisor"
+HR_DEFAULT_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
+HR_TAGS = TAGS + [{"Key": "Component", "Value": "hr-advisor"}]
 
 
 # ── 요청 로그(MCP): interceptor → Firehose → S3(logs/) → Athena ──
@@ -116,7 +134,37 @@ def save_config(**updates: Any) -> Dict[str, Any]:
     cfg = {**load_config(), "projectName": project_name, "accountId": account_id, "region": region, **updates}
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+    _sync_hr_advisor_config(cfg)
     return cfg
+
+
+def _sync_hr_advisor_config(cfg: Dict[str, Any]) -> None:
+    """MCP 이미지가 읽을 runtime/hr-advisor/config.json 에 HR 키를 동기화."""
+    hr_keys = {
+        k: cfg[k]
+        for k in (
+            "projectName",
+            "accountId",
+            "region",
+            "hr_aurora_cluster_id",
+            "hr_aurora_cluster_arn",
+            "hr_aurora_secret_arn",
+            "hr_aurora_database",
+            "hr_advisor_model_id",
+            "hr_advisor_mcp_runtime_arn",
+            "hr_advisor_mcp_url",
+            "hr_advisor_mcp_role",
+            "hr_advisor_mcp_ecr_repository",
+            "hr_advisor_mcp_image_tag",
+        )
+        if k in cfg
+    }
+    if not hr_keys:
+        return
+    HR_MCP_DIR.mkdir(parents=True, exist_ok=True)
+    HR_CONFIG_PATH.write_text(
+        json.dumps(hr_keys, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
 
 
 def read_env_file(key: str) -> str:
@@ -734,7 +782,7 @@ def gateway_params(role_arn: str, interceptor_arn: str, name: str = GATEWAY_NAME
                    jwt: Optional[Dict[str, Any]] = None, description: Optional[str] = None) -> Dict[str, Any]:
     """create_gateway 인자. MCP 프로토콜, REQUEST·RESPONSE 양쪽에 같은 인터셉터.
 
-    인증: 기본은 IAM(SigV4). jwt={"discovery_url", "client_id"} 를 주면 CUSTOM_JWT — Cognito(Google federation)가 발급한 토큰을
+    인증: 기본은 IAM(SigV4). jwt={"discovery_url", "client_id"} 를 주면 CUSTOM_JWT — Cognito(Entra federation)가 발급한 토큰을
     Cognito 의 discovery URL 로 검증하고, 토큰의 client_id 가 앱 클라이언트와 일치하는 요청만 통과시킨다(액세스 토큰에는 `aud` 가 없고
     `client_id` 클레임이 있어 allowedClients 로 검사한다). 호출자는 IAM 주체가 아니라 Cognito 사용자이므로 인터셉터가 토큰의
     클레임으로 사용자를 알아볼 수 있다."""
@@ -889,17 +937,532 @@ def ensure_gateways(recreate: bool = False) -> None:
     ensure_gateway(WEBSEARCH_REGION, websearch=True, cognito_jwt=False, name=WEBSEARCH_GATEWAY_NAME, recreate=recreate)
 
 
-def ensure_hr_advisor(*, skip_docker: bool = False) -> Dict[str, str]:
-    """Aurora HR DB + HR Advisor MCP Runtime 을 만들고 `gw-ai-portal` target 으로 붙인다.
+# ── HR Advisor: Aurora + runtime/hr-advisor/installer.py + Gateway target ──
 
-    실제 로직은 `runtime/installer_hr.py` 에 있다. VPC(`vpc_id`)와 gateway(`gateway_id`)가
-    config.json 에 있어야 한다.
+def _hr_portal_vpc_and_subnets(cfg: Dict[str, Any]) -> Tuple[str, List[str]]:
+    vpc_id = cfg.get("vpc_id")
+    if not vpc_id:
+        raise RuntimeError(
+            "application/config.json 에 vpc_id 가 없습니다. "
+            "먼저 `python installer.py` 로 ai-portal 네트워크를 구성하세요."
+        )
+    subnets = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["Subnets"]
+    by_az: Dict[str, str] = {}
+    for sn in sorted(subnets, key=lambda s: s["SubnetId"]):
+        by_az.setdefault(sn["AvailabilityZone"], sn["SubnetId"])
+    subnet_ids = list(by_az.values())
+    if len(subnet_ids) < 2:
+        raise RuntimeError(
+            f"VPC {vpc_id} 에 서로 다른 AZ 서브넷이 2개 이상 필요합니다 "
+            f"(found {len(subnet_ids)})"
+        )
+    return vpc_id, subnet_ids[:2]
+
+
+def _ensure_hr_db_network(cfg: Dict[str, Any]) -> Dict[str, str]:
+    logger.info("HR Advisor [1/4] Aurora DB subnet group / security group")
+    vpc_id, subnet_ids = _hr_portal_vpc_and_subnets(cfg)
+    try:
+        rds.describe_db_subnet_groups(DBSubnetGroupName=HR_DB_SUBNET_GROUP)
+        logger.warning("DB subnet group exists: %s", HR_DB_SUBNET_GROUP)
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "DBSubnetGroupNotFoundFault":
+            raise
+        rds.create_db_subnet_group(
+            DBSubnetGroupName=HR_DB_SUBNET_GROUP,
+            DBSubnetGroupDescription=f"HR Advisor Aurora subnets for {project_name}",
+            SubnetIds=subnet_ids,
+            Tags=HR_TAGS,
+        )
+        logger.info("✓ Created DB subnet group: %s", HR_DB_SUBNET_GROUP)
+
+    existing_sg = ec2.describe_security_groups(
+        Filters=[
+            {"Name": "group-name", "Values": [HR_DB_SG_NAME]},
+            {"Name": "vpc-id", "Values": [vpc_id]},
+        ]
+    )["SecurityGroups"]
+    if existing_sg:
+        sg_id = existing_sg[0]["GroupId"]
+        logger.warning("Security group exists: %s (%s)", HR_DB_SG_NAME, sg_id)
+    else:
+        sg_id = ec2.create_security_group(
+            GroupName=HR_DB_SG_NAME,
+            Description="HR Advisor Aurora (Data API; no inbound required)",
+            VpcId=vpc_id,
+            TagSpecifications=[{
+                "ResourceType": "security-group",
+                "Tags": HR_TAGS + [{"Key": "Name", "Value": HR_DB_SG_NAME}],
+            }],
+        )["GroupId"]
+        logger.info("✓ Created security group: %s", sg_id)
+
+    info = {
+        "hr_aurora_vpc_id": vpc_id,
+        "hr_aurora_subnet_group": HR_DB_SUBNET_GROUP,
+        "hr_aurora_sg_id": sg_id,
+    }
+    save_config(**info)
+    return info
+
+
+def _wait_hr_cluster_available(cluster_id: str, timeout: int = 1800) -> Dict[str, Any]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        cluster = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
+        status = cluster.get("Status", "")
+        logger.info("  Aurora cluster status: %s", status)
+        if status == "available":
+            return cluster
+        if status in ("deleting", "incompatible-network", "migration-failed"):
+            raise RuntimeError(f"Aurora cluster terminal status: {status}")
+        time.sleep(20)
+    raise TimeoutError(f"Timed out waiting for Aurora cluster {cluster_id}")
+
+
+def _wait_hr_instance_available(instance_id: str, timeout: int = 1800) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        inst = rds.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0]
+        status = inst.get("DBInstanceStatus", "")
+        logger.info("  Aurora instance status: %s", status)
+        if status == "available":
+            return
+        if status in ("deleting", "failed", "incompatible-network"):
+            raise RuntimeError(f"Aurora instance terminal status: {status}")
+        time.sleep(20)
+    raise TimeoutError(f"Timed out waiting for Aurora instance {instance_id}")
+
+
+def _ensure_hr_aurora_cluster(net: Dict[str, str]) -> Dict[str, str]:
+    logger.info("HR Advisor [2/4] Aurora Serverless v2 cluster (Data API)")
+    try:
+        rds.describe_db_clusters(DBClusterIdentifier=HR_DB_CLUSTER_ID)
+        logger.warning("Aurora cluster exists: %s", HR_DB_CLUSTER_ID)
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "DBClusterNotFoundFault":
+            raise
+        logger.info("  Creating Aurora cluster: %s", HR_DB_CLUSTER_ID)
+        rds.create_db_cluster(
+            DBClusterIdentifier=HR_DB_CLUSTER_ID,
+            Engine="aurora-postgresql",
+            EngineVersion="16.8",
+            DatabaseName=HR_DB_NAME,
+            MasterUsername=HR_DB_MASTER_USER,
+            ManageMasterUserPassword=True,
+            DBSubnetGroupName=net["hr_aurora_subnet_group"],
+            VpcSecurityGroupIds=[net["hr_aurora_sg_id"]],
+            ServerlessV2ScalingConfiguration={
+                "MinCapacity": 0.0,
+                "MaxCapacity": 1.0,
+                "SecondsUntilAutoPause": 1800,
+            },
+            StorageEncrypted=True,
+            EnableHttpEndpoint=True,
+            DeletionProtection=False,
+            BackupRetentionPeriod=1,
+            Tags=HR_TAGS,
+        )
+
+    cluster = _wait_hr_cluster_available(HR_DB_CLUSTER_ID)
+    cluster_arn = cluster["DBClusterArn"]
+    secret_arn = (cluster.get("MasterUserSecret") or {}).get("SecretArn") or ""
+    if not secret_arn:
+        time.sleep(5)
+        cluster = rds.describe_db_clusters(DBClusterIdentifier=HR_DB_CLUSTER_ID)["DBClusters"][0]
+        secret_arn = (cluster.get("MasterUserSecret") or {}).get("SecretArn") or ""
+    if not secret_arn:
+        raise RuntimeError("Aurora MasterUserSecret.SecretArn 을 찾지 못했습니다")
+
+    if not cluster.get("HttpEndpointEnabled"):
+        logger.info("  Enabling Data API (HTTP endpoint)")
+        try:
+            rds.enable_http_endpoint(ResourceArn=cluster_arn)
+        except ClientError as e:
+            logger.warning("  enable_http_endpoint: %s", e)
+
+    try:
+        rds.describe_db_instances(DBInstanceIdentifier=HR_DB_INSTANCE_ID)
+        logger.warning("Aurora instance exists: %s", HR_DB_INSTANCE_ID)
+    except ClientError as e:
+        if e.response["Error"]["Code"] not in ("DBInstanceNotFound", "DBInstanceNotFoundFault"):
+            raise
+        logger.info("  Creating Aurora Serverless v2 instance: %s", HR_DB_INSTANCE_ID)
+        rds.create_db_instance(
+            DBInstanceIdentifier=HR_DB_INSTANCE_ID,
+            DBInstanceClass="db.serverless",
+            Engine="aurora-postgresql",
+            DBClusterIdentifier=HR_DB_CLUSTER_ID,
+            PubliclyAccessible=False,
+            Tags=HR_TAGS,
+        )
+    _wait_hr_instance_available(HR_DB_INSTANCE_ID)
+
+    info = {
+        "hr_aurora_cluster_id": HR_DB_CLUSTER_ID,
+        "hr_aurora_cluster_arn": cluster_arn,
+        "hr_aurora_secret_arn": secret_arn,
+        "hr_aurora_database": HR_DB_NAME,
+        "hr_aurora_instance_id": HR_DB_INSTANCE_ID,
+        "hr_advisor_model_id": HR_DEFAULT_MODEL_ID,
+    }
+    save_config(**info)
+    logger.info("✓ Aurora ready: %s", cluster_arn)
+    return info
+
+
+def _hr_exec_sql(cluster_arn: str, secret_arn: str, sql: str) -> Dict[str, Any]:
+    return rds_data.execute_statement(
+        resourceArn=cluster_arn,
+        secretArn=secret_arn,
+        database=HR_DB_NAME,
+        sql=sql.rstrip(";"),
+    )
+
+
+def _hr_batch_insert(
+    cluster_arn: str,
+    secret_arn: str,
+    sql: str,
+    parameter_sets: List[List[Dict[str, Any]]],
+    chunk: int = 50,
+) -> None:
+    for i in range(0, len(parameter_sets), chunk):
+        part = parameter_sets[i : i + chunk]
+        rds_data.batch_execute_statement(
+            resourceArn=cluster_arn,
+            secretArn=secret_arn,
+            database=HR_DB_NAME,
+            sql=sql,
+            parameterSets=part,
+        )
+        logger.info("  Inserted rows %s–%s", i + 1, i + len(part))
+
+
+def _load_hr_sample_data(db: Dict[str, str]) -> None:
+    logger.info("HR Advisor [3/4] Creating employees table and loading %s", HR_CSV_PATH.name)
+    if not HR_CSV_PATH.is_file():
+        raise FileNotFoundError(f"CSV not found: {HR_CSV_PATH}")
+
+    cluster_arn = db["hr_aurora_cluster_arn"]
+    secret_arn = db["hr_aurora_secret_arn"]
+    ddl = """
+    CREATE TABLE IF NOT EXISTS employees (
+        emp_id      VARCHAR(32) PRIMARY KEY,
+        name        VARCHAR(100) NOT NULL,
+        gender      VARCHAR(10),
+        birth_date  DATE,
+        address     VARCHAR(255),
+        department  VARCHAR(100),
+        job_title   VARCHAR(100),
+        job_grade   VARCHAR(50),
+        hire_date   DATE,
+        email       VARCHAR(255),
+        phone       VARCHAR(50)
+    )
     """
-    runtime_dir = str(ROOT / "runtime")
-    if runtime_dir not in sys.path:
-        sys.path.insert(0, runtime_dir)
-    import installer_hr  # runtime/ 아래 독립 스크립트
+    last_err: Optional[Exception] = None
+    for attempt_n in range(1, 13):
+        try:
+            _hr_exec_sql(cluster_arn, secret_arn, ddl)
+            last_err = None
+            break
+        except ClientError as e:
+            last_err = e
+            logger.warning("  Data API not ready (attempt %s/12): %s", attempt_n, e)
+            time.sleep(15)
+    if last_err:
+        raise last_err
 
+    count_resp = _hr_exec_sql(cluster_arn, secret_arn, "SELECT COUNT(*) FROM employees")
+    existing = int(
+        (count_resp.get("records") or [[{"longValue": 0}]])[0][0].get("longValue", 0)
+    )
+    if existing > 0:
+        logger.warning("employees 테이블에 이미 %s행이 있어 CSV 적재를 건너뜁니다", existing)
+        return
+
+    insert_sql = (
+        "INSERT INTO employees "
+        "(emp_id, name, gender, birth_date, address, department, "
+        "job_title, job_grade, hire_date, email, phone) "
+        "VALUES (:emp_id, :name, :gender, :birth_date, :address, :department, "
+        ":job_title, :job_grade, :hire_date, :email, :phone)"
+    )
+    parameter_sets: List[List[Dict[str, Any]]] = []
+    with HR_CSV_PATH.open(newline="", encoding="utf-8-sig") as f:
+        for row in csv.DictReader(f):
+            parameter_sets.append([
+                {"name": "emp_id", "value": {"stringValue": row["emp_id"].strip()}},
+                {"name": "name", "value": {"stringValue": row["name"].strip()}},
+                {"name": "gender", "value": {"stringValue": row["gender"].strip()}},
+                {
+                    "name": "birth_date",
+                    "value": {"stringValue": row["birth_date"].strip()},
+                    "typeHint": "DATE",
+                },
+                {"name": "address", "value": {"stringValue": row["address"].strip()}},
+                {"name": "department", "value": {"stringValue": row["department"].strip()}},
+                {"name": "job_title", "value": {"stringValue": row["job_title"].strip()}},
+                {"name": "job_grade", "value": {"stringValue": row["job_grade"].strip()}},
+                {
+                    "name": "hire_date",
+                    "value": {"stringValue": row["hire_date"].strip()},
+                    "typeHint": "DATE",
+                },
+                {"name": "email", "value": {"stringValue": row["email"].strip()}},
+                {"name": "phone", "value": {"stringValue": row["phone"].strip()}},
+            ])
+
+    _hr_batch_insert(cluster_arn, secret_arn, insert_sql, parameter_sets)
+    verify = _hr_exec_sql(cluster_arn, secret_arn, "SELECT COUNT(*) FROM employees")
+    total = int((verify.get("records") or [[{"longValue": 0}]])[0][0].get("longValue", 0))
+    logger.info("✓ Loaded %s employee rows", total)
+    save_config(hr_aurora_row_count=total)
+
+
+def _load_hr_advisor_installer():
+    path = HR_MCP_DIR / "installer.py"
+    if not path.is_file():
+        raise RuntimeError(f"hr-advisor installer not found: {path}")
+    spec = importlib.util.spec_from_file_location("hr_advisor_installer", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load installer module: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _deploy_hr_advisor_mcp(*, skip_docker: bool = False) -> Dict[str, str]:
+    """IAM → Docker/ECR → AgentCore Runtime via runtime/hr-advisor/installer.py."""
+    logger.info("HR Advisor [4/4] Deploying MCP via runtime/hr-advisor/installer.py")
+    installer = _load_hr_advisor_installer()
+    argv: List[str] = []
+    if skip_docker:
+        argv.append("--skip-docker-build")
+    rc = installer.main(argv)
+    if rc != 0:
+        raise RuntimeError(f"hr-advisor/installer.py failed with exit code {rc}")
+
+    cfg = load_config()
+    hr_cfg: Dict[str, Any] = {}
+    if HR_CONFIG_PATH.is_file():
+        try:
+            hr_cfg = json.loads(HR_CONFIG_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            hr_cfg = {}
+
+    agent_runtime_arn = (
+        hr_cfg.get("agent_runtime_arn")
+        or hr_cfg.get("hr_advisor_mcp_runtime_arn")
+        or cfg.get("hr_advisor_mcp_runtime_arn")
+    )
+    mcp_url = (
+        hr_cfg.get("hr_advisor_mcp_url")
+        or hr_cfg.get("mcp_url")
+        or cfg.get("hr_advisor_mcp_url")
+    )
+    role_arn = (
+        hr_cfg.get("agent_runtime_role")
+        or hr_cfg.get("hr_advisor_mcp_role")
+        or cfg.get("hr_advisor_mcp_role")
+    )
+    repository = (
+        hr_cfg.get("ecr_repository")
+        or hr_cfg.get("hr_advisor_mcp_ecr_repository")
+        or cfg.get("hr_advisor_mcp_ecr_repository")
+        or "hr_advisor"
+    )
+    image_tag = (
+        hr_cfg.get("latest_image_tag")
+        or hr_cfg.get("hr_advisor_mcp_image_tag")
+        or cfg.get("hr_advisor_mcp_image_tag")
+    )
+    if not agent_runtime_arn or not mcp_url:
+        raise RuntimeError(
+            "hr-advisor/installer.py finished but runtime ARN / MCP URL are missing"
+        )
+
+    info = {
+        "agent_runtime_arn": agent_runtime_arn,
+        "hr_advisor_mcp_runtime_arn": agent_runtime_arn,
+        "hr_advisor_mcp_url": mcp_url,
+        "hr_advisor_mcp_role": role_arn,
+        "hr_advisor_mcp_ecr_repository": repository,
+        "hr_advisor_mcp_image_tag": image_tag,
+    }
+    save_config(**{k: v for k, v in info.items() if k.startswith("hr_") and v})
+    logger.info("✓ HR Advisor MCP Runtime: %s", agent_runtime_arn)
+    return info
+
+
+def _find_gateway_target(gateway_id: str, target_name: str) -> Optional[Dict[str, Any]]:
+    for target in agentcore.list_gateway_targets(gatewayIdentifier=gateway_id).get("items") or []:
+        if target.get("name") == target_name:
+            return target
+    return None
+
+
+def _wait_gateway_target_ready(gateway_id: str, target_id: str, timeout: int = 600) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        target = agentcore.get_gateway_target(
+            gatewayIdentifier=gateway_id, targetId=target_id
+        )
+        status = target.get("status", "")
+        if status == "READY":
+            logger.info("  Gateway target ready: %s", target_id)
+            return
+        if status.endswith("FAILED") or status.endswith("UNSUCCESSFUL"):
+            raise RuntimeError(
+                f"Gateway target {target_id} terminal status: {status} "
+                f"reasons={target.get('statusReasons')}"
+            )
+        logger.info("  Waiting for gateway target %s: %s", target_id, status)
+        time.sleep(8)
+    raise TimeoutError(f"Timed out waiting for gateway target {target_id}")
+
+
+def _put_hr_runtime_resource_policy(agent_runtime_arn: str, gateway_role_arn: str) -> None:
+    harness_role_arn = f"arn:aws:iam::{account_id}:role/role-harness-for-{project_name}-{region}"
+    principals = [gateway_role_arn]
+    try:
+        iam.get_role(RoleName=harness_role_arn.rsplit("/", 1)[-1])
+        principals.append(harness_role_arn)
+    except ClientError:
+        pass
+    policy = {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Sid": "AllowInvokeFromGatewayAndHarness",
+            "Effect": "Allow",
+            "Principal": {"AWS": principals if len(principals) > 1 else principals[0]},
+            "Action": [
+                "bedrock-agentcore:InvokeAgentRuntime",
+                "bedrock-agentcore:InvokeAgentRuntimeForUser",
+            ],
+            "Resource": agent_runtime_arn,
+        }],
+    }
+    try:
+        agentcore.put_resource_policy(
+            resourceArn=agent_runtime_arn,
+            policy=json.dumps(policy),
+        )
+        logger.info("  ✓ Resource policy set on MCP Runtime")
+    except ClientError as e:
+        logger.warning("  Could not put resource policy on MCP Runtime: %s", e)
+
+
+def _attach_hr_gateway_target(gateway_id: str, mcp_url: str) -> str:
+    target_configuration = {"mcp": {"mcpServer": {"endpoint": mcp_url}}}
+    credential_provider_configurations = [{
+        "credentialProviderType": "GATEWAY_IAM_ROLE",
+        "credentialProvider": {
+            "iamCredentialProvider": {
+                "service": "bedrock-agentcore",
+                "region": region,
+            }
+        },
+    }]
+
+    last_error: Optional[Exception] = None
+    target_id: Optional[str] = None
+    for attempt_n in range(1, 4):
+        existing = _find_gateway_target(gateway_id, HR_GATEWAY_TARGET_NAME)
+        target_id = existing.get("targetId") if existing else None
+        if existing and existing.get("status") == "FAILED" and target_id:
+            logger.warning(
+                "  Gateway target FAILED (attempt %s); deleting before recreate",
+                attempt_n,
+            )
+            agentcore.delete_gateway_target(
+                gatewayIdentifier=gateway_id, targetId=target_id
+            )
+            for _ in range(60):
+                try:
+                    agentcore.get_gateway_target(
+                        gatewayIdentifier=gateway_id, targetId=target_id
+                    )
+                    time.sleep(5)
+                except ClientError as e:
+                    if e.response["Error"]["Code"] == "ResourceNotFoundException":
+                        break
+                    raise
+            target_id = None
+            time.sleep(10)
+
+        try:
+            if not target_id:
+                logger.info(
+                    "  Creating gateway target '%s' → %s",
+                    HR_GATEWAY_TARGET_NAME,
+                    mcp_url,
+                )
+                created = agentcore.create_gateway_target(
+                    gatewayIdentifier=gateway_id,
+                    name=HR_GATEWAY_TARGET_NAME,
+                    description="AgentCore Runtime MCP (HR Advisor / Aurora text-to-SQL)",
+                    targetConfiguration=target_configuration,
+                    credentialProviderConfigurations=credential_provider_configurations,
+                )
+                target_id = created["targetId"]
+            else:
+                logger.info("  Updating gateway target %s", target_id)
+                agentcore.update_gateway_target(
+                    gatewayIdentifier=gateway_id,
+                    targetId=target_id,
+                    name=HR_GATEWAY_TARGET_NAME,
+                    description="AgentCore Runtime MCP (HR Advisor / Aurora text-to-SQL)",
+                    targetConfiguration=target_configuration,
+                    credentialProviderConfigurations=credential_provider_configurations,
+                )
+            _wait_gateway_target_ready(gateway_id, target_id)
+            last_error = None
+            break
+        except Exception as e:
+            last_error = e
+            logger.warning("  Gateway target attempt %s failed: %s", attempt_n, e)
+            time.sleep(20)
+
+    if last_error or not target_id:
+        raise RuntimeError(f"Failed to attach gateway target: {last_error}")
+
+    try:
+        agentcore.synchronize_gateway_targets(
+            gatewayIdentifier=gateway_id, targetIdList=[target_id]
+        )
+        _wait_gateway_target_ready(gateway_id, target_id)
+    except ClientError as e:
+        logger.warning("  synchronize_gateway_targets: %s", e)
+    return target_id
+
+
+def _ensure_hr_gateway_target(mcp_info: Dict[str, str]) -> Dict[str, str]:
+    logger.info("HR Advisor: attaching MCP to gw-ai-portal")
+    cfg = load_config()
+    gateway_id = cfg.get("gateway_id")
+    if not gateway_id:
+        raise RuntimeError(
+            "config.json 에 gateway_id 가 없습니다. "
+            "`python installer.py --gateway-only` 를 먼저 실행하세요."
+        )
+
+    gateway_role_arn = iam.get_role(RoleName=gateway_role_name(region))["Role"]["Arn"]
+    _put_hr_runtime_resource_policy(mcp_info["agent_runtime_arn"], gateway_role_arn)
+    target_id = _attach_hr_gateway_target(gateway_id, mcp_info["hr_advisor_mcp_url"])
+    info = {"hr_advisor_mcp_gateway_target_id": target_id}
+    save_config(**info)
+    logger.info("✓ Gateway target ready: %s", target_id)
+    return info
+
+
+def ensure_hr_advisor(*, skip_docker: bool = False) -> Dict[str, str]:
+    """Aurora HR DB + hr-advisor MCP Runtime + `gw-ai-portal` target.
+
+    MCP 배포는 `runtime/hr-advisor/installer.py` 에 위임한다.
+    VPC(`vpc_id`)와 gateway(`gateway_id`)가 config.json 에 있어야 한다.
+    """
     cfg = load_config()
     if not cfg.get("vpc_id"):
         raise RuntimeError("vpc_id 가 없습니다. VPC 를 먼저 구성하세요 (전체 설치 또는 create_vpc).")
@@ -907,12 +1470,18 @@ def ensure_hr_advisor(*, skip_docker: bool = False) -> Dict[str, str]:
         raise RuntimeError(
             "gateway_id 가 없습니다. `python installer.py --gateway-only` 를 먼저 실행하세요."
         )
-    logger.info("HR Advisor: Aurora + MCP Runtime → gw-ai-portal target")
-    return installer_hr.ensure_all(skip_docker=skip_docker)
+    logger.info("HR Advisor: Aurora + runtime/hr-advisor/installer.py → gw-ai-portal target")
+    net = _ensure_hr_db_network(cfg)
+    db = _ensure_hr_aurora_cluster(net)
+    _load_hr_sample_data(db)
+    mcp_info = _deploy_hr_advisor_mcp(skip_docker=skip_docker)
+    target_info = _ensure_hr_gateway_target(mcp_info)
+    mcp_info.update(target_info)
+    return mcp_info
 
 
 # ── 1d-2. Cognito (Gateway JWT 인증의 IdP) ──────────────────────────────────
-# 사용자가 포털에 Google 로그인하면 Cognito 사용자(federated)로 등록되고, Cognito 가 JWT 를 발급한다.
+# 사용자가 포털·MCP 에서 Cognito Hosted UI → Entra 로그인하면 federated 사용자가 등록되고 Cognito 가 JWT 를 발급한다.
 # Gateway(CUSTOM_JWT)는 Cognito 의 discovery URL 로 토큰을 검증한다. 액세스 토큰은 최대 24시간이라 만료 없는 JWT 는 없고,
 # 대신 리프레시 토큰(최대 10년)으로 새 액세스 토큰을 받는다.
 COGNITO_REGION = "us-east-1"                               # 사용자 풀 리전(포털 JWT Gateway 와 별개)
@@ -931,46 +1500,102 @@ def cognito_pool_params() -> Dict[str, Any]:
 
 
 def cognito_client_params(pool_id: str) -> Dict[str, Any]:
-    """앱 클라이언트(시크릿 없음). 사용자는 Google 이 아니라 **포털이** 신원을 확인한 뒤 Cognito 에 만들고(AdminCreateUser),
-    토큰도 포털(서버)이 관리자 인증(AdminInitiateAuth)으로 발급한다. 갱신은 리프레시 토큰으로 한다.
-    토큰 수명은 Cognito 가 허용하는 최대: 액세스 24시간, 리프레시 약 10년."""
+    """앱 클라이언트(시크릿 없음). 포털·MCP 모두 Cognito Hosted UI → Entra OIDC federation.
+    액세스/리프레시 토큰은 OAuth code+PKCE 로 받고, 포털이 refresh 로 MCP access JWT 를 재발급한다.
+    토큰 수명: 액세스 24시간, 리프레시 약 10년."""
     return dict(
         UserPoolId=pool_id, ClientName=COGNITO_CLIENT_NAME, GenerateSecret=False,
         AccessTokenValidity=ACCESS_TOKEN_HOURS, IdTokenValidity=ACCESS_TOKEN_HOURS, RefreshTokenValidity=REFRESH_TOKEN_DAYS,
         TokenValidityUnits={"AccessToken": "hours", "IdToken": "hours", "RefreshToken": "days"},
+        # REFRESH: 포털 Hosted UI 로그인 후 MCP access JWT 재발급.
+        # ADMIN_USER_PASSWORD: add_user.sh 등 서비스/수동 계정용(사람 계정은 Entra federation).
         ExplicitAuthFlows=["ALLOW_REFRESH_TOKEN_AUTH", "ALLOW_ADMIN_USER_PASSWORD_AUTH"],
         EnableTokenRevocation=True,                      # 승인 취소 시 리프레시 토큰을 폐기할 수 있다
         PreventUserExistenceErrors="ENABLED")
 
 
 MCP_CALLBACK_PORT = 8484
+ENTRA_IDP_NAME = "EntraID"
+
+
+def _portal_origins_for_oauth() -> List[str]:
+    """로컬·배포 오리진을 모두 모은다. .env PORTAL_ORIGIN 이 localhost 여도 sharing_url 은 빠지지 않게 한다."""
+    cfg = load_config()
+    seen: set[str] = set()
+    out: List[str] = []
+    for raw in (read_env_file("PORTAL_ORIGIN"), cfg.get("sharing_url"), cfg.get("approval_link_base")):
+        origin = (raw or "").strip().rstrip("/")
+        if not origin or origin in seen:
+            continue
+        if origin.startswith("https://") or origin.startswith("http://localhost"):
+            seen.add(origin)
+            out.append(origin)
+    return out
+
+
+def _portal_callback_urls() -> List[str]:
+    """포털 Hosted UI 콜백 + Claude Code/로컬 MCP OAuth 콜백."""
+    urls = [f"http://localhost:{MCP_CALLBACK_PORT}/callback",
+            "http://localhost:8501/api/auth/callback"]
+    for origin in _portal_origins_for_oauth():
+        cb = f"{origin}/api/auth/callback"
+        if cb not in urls:
+            urls.append(cb)
+    return urls
+
+
+def _portal_logout_urls() -> List[str]:
+    urls = ["http://localhost:8501/"]
+    for origin in _portal_origins_for_oauth():
+        logout = f"{origin}/"
+        if logout not in urls and origin not in urls:
+            urls.append(logout)
+    return urls
 
 
 def cognito_oauth_params() -> Dict[str, Any]:
-    """Claude Code 의 `claude mcp add --client-id ... --callback-port 8484` 브라우저 로그인(authorization code)용 OAuth 설정."""
-    return dict(SupportedIdentityProviders=["COGNITO", "Google"], AllowedOAuthFlowsUserPoolClient=True,
+    """포털 로그인·Claude Code MCP OAuth(authorization code + PKCE)용. IdP 는 EntraID."""
+    return dict(SupportedIdentityProviders=["COGNITO", ENTRA_IDP_NAME], AllowedOAuthFlowsUserPoolClient=True,
                 AllowedOAuthFlows=["code"], AllowedOAuthScopes=["openid", "email", "profile"],
-                CallbackURLs=[f"http://localhost:{MCP_CALLBACK_PORT}/callback"])
+                CallbackURLs=_portal_callback_urls(), LogoutURLs=_portal_logout_urls())
 
 
-def ensure_google_idp(cg: Any, pool_id: str) -> None:
-    """Cognito 에 Google 을 Identity Provider 로 둔다(Claude Code 의 브라우저 로그인용). 시크릿은 .env 에서만 읽고 로그에 남기지 않는다.
-    이메일을 매핑해야 Gateway 인터셉터가 토큰의 사용자를 이메일로 찾아 승인 목록과 맞춰 볼 수 있다."""
-    cid, secret = read_env_file("GOOGLE_CLIENT_ID"), read_env_file("GOOGLE_CLIENT_SECRET")
-    if not cid or not secret:
-        logger.warning("GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET 이 .env 에 없어 Google IdP 를 건너뜁니다")
-        return
-    params = dict(UserPoolId=pool_id, ProviderName="Google", ProviderDetails={
-        "client_id": cid, "client_secret": secret, "authorize_scopes": "openid email profile"},
-        AttributeMapping={"email": "email", "username": "sub"})
+def ensure_entra_idp(cg: Any, pool_id: str) -> None:
+    """Cognito 에 Microsoft Entra ID 를 OIDC IdP 로 둔다. 시크릿은 .env 에서만 읽고 로그에 남기지 않는다.
+    Azure App Registration Redirect URI 에 Cognito .../oauth2/idpresponse 를 등록해야 한다."""
+    cid = read_env_file("ENTRA_CLIENT_ID")
+    secret = read_env_file("ENTRA_CLIENT_SECRET")
+    issuer = read_env_file("ENTRA_OIDC_ISSUER")
+    scopes = read_env_file("ENTRA_AUTHORIZE_SCOPES") or "openid email profile"
+    if not cid or not secret or not issuer:
+        raise RuntimeError(
+            "ENTRA_CLIENT_ID / ENTRA_CLIENT_SECRET / ENTRA_OIDC_ISSUER 가 .env 에 필요합니다 "
+            "(예: https://login.microsoftonline.com/<tenant-id>/v2.0)")
+    params = dict(
+        UserPoolId=pool_id, ProviderName=ENTRA_IDP_NAME,
+        ProviderDetails={
+            "client_id": cid, "client_secret": secret, "authorize_scopes": scopes,
+            "oidc_issuer": issuer, "attributes_request_method": "GET",
+        },
+        AttributeMapping={"email": "email", "username": "sub", "name": "name"})
     try:
-        cg.create_identity_provider(ProviderType="Google", **params)
-        logger.info("Created Google identity provider")
+        cg.create_identity_provider(ProviderType="OIDC", **params)
+        logger.info("Created Entra ID OIDC identity provider")
     except ClientError as e:
         if e.response["Error"]["Code"] != "DuplicateProviderException":
             raise
         cg.update_identity_provider(**params)
-        logger.info("Google identity provider exists (설정 갱신)")
+        logger.info("Entra ID identity provider exists (설정 갱신)")
+
+
+def remove_google_idp(cg: Any, pool_id: str) -> None:
+    """앱 클라이언트가 Entra 만 쓰도록 전환된 뒤 레거시 Google IdP 를 제거한다."""
+    try:
+        cg.delete_identity_provider(UserPoolId=pool_id, ProviderName="Google")
+        logger.info("Removed legacy Google identity provider")
+    except ClientError as e:
+        if e.response["Error"]["Code"] not in ("ResourceNotFoundException", "InvalidParameterException"):
+            logger.warning("Google IdP 삭제 건너뜀: %s", e.response["Error"].get("Code"))
 
 
 def cognito_domain_prefix() -> str:
@@ -1019,8 +1644,8 @@ def ensure_cognito_domain(cg: Any, pool_id: str) -> str:
 
 
 def ensure_cognito() -> Dict[str, str]:
-    """사용자 풀 + Hosted UI 도메인 + Google IdP + 앱 클라이언트. 이미 있으면 재사용한다(앱 클라이언트 설정은 코드와 맞춘다).
-    로그인은 Google federation 이다. 사용 승인은 Cognito 그룹이 아니라 포털이 MCP 항목에 기록한 승인자 목록(이메일)으로 판단한다."""
+    """사용자 풀 + Hosted UI 도메인 + Entra OIDC IdP + 앱 클라이언트. 이미 있으면 재사용한다(앱 클라이언트 설정은 코드와 맞춘다).
+    로그인은 Cognito → Entra federation. 사용 승인은 Cognito 그룹이 아니라 포털이 MCP 항목에 기록한 승인자 목록(이메일)으로 판단한다."""
     cg = session.client("cognito-idp", region_name=COGNITO_REGION)
     logger.info("[1d-2] Cognito user pool '%s' in %s", COGNITO_POOL_NAME, COGNITO_REGION)
     pool = next((p for p in cg.list_user_pools(MaxResults=60)["UserPools"] if p["Name"] == COGNITO_POOL_NAME), None)
@@ -1032,8 +1657,8 @@ def ensure_cognito() -> Dict[str, str]:
         logger.info("Created user pool: %s", pool_id)
     domain_prefix = ensure_cognito_domain(cg, pool_id)
     hosted = f"{domain_prefix}.auth.{COGNITO_REGION}.amazoncognito.com"
-    google_redirect = f"https://{hosted}/oauth2/idpresponse"
-    ensure_google_idp(cg, pool_id)
+    idp_redirect = f"https://{hosted}/oauth2/idpresponse"
+    ensure_entra_idp(cg, pool_id)
     cl = next((c for c in cg.list_user_pool_clients(UserPoolId=pool_id, MaxResults=60)["UserPoolClients"]
                if c["ClientName"] == COGNITO_CLIENT_NAME), None)
     if cl:
@@ -1045,13 +1670,16 @@ def ensure_cognito() -> Dict[str, str]:
     else:
         client_id = cg.create_user_pool_client(**cognito_client_params(pool_id), **cognito_oauth_params())["UserPoolClient"]["ClientId"]
         logger.info("Created app client: %s", client_id)
+    remove_google_idp(cg, pool_id)
+    issuer = f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/{pool_id}"
     info = {"cognito_user_pool_id": pool_id, "cognito_client_id": client_id, "cognito_region": COGNITO_REGION,
-            "cognito_discovery_url": f"https://cognito-idp.{COGNITO_REGION}.amazonaws.com/{pool_id}/.well-known/openid-configuration",
+            "cognito_discovery_url": f"{issuer}/.well-known/openid-configuration",
+            "cognito_issuer_url": issuer,
             "cognito_domain": hosted, "cognito_domain_prefix": domain_prefix,
-            "cognito_google_redirect_uri": google_redirect}
+            "cognito_idp_redirect_uri": idp_redirect}
     save_config(**info)
     logger.info("✓ Cognito ready: %s (Hosted UI %s)", info["cognito_discovery_url"], hosted)
-    logger.info("  Google OAuth 승인된 리디렉션 URI 에 추가: %s", google_redirect)
+    logger.info("  Entra App Registration Redirect URI 에 추가: %s", idp_redirect)
     return info
 
 
@@ -1478,11 +2106,11 @@ def create_ecs_roles(secret_arns: List[str]) -> Dict[str, str]:
             # Playground 대화 저장소(사용자·agent 별 task 와 메시지). 목록은 Query 로만 읽으므로 Scan 은 주지 않는다
             {"Sid": "PlaygroundTable", "Effect": "Allow", "Resource": [f"arn:aws:dynamodb:{region}:{account_id}:table/{PLAYGROUND_DDB_TABLE}"],
              "Action": ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:BatchWriteItem", "dynamodb:Query"]},
-            # MCP 접속 토큰: 로그인한 사용자를 Cognito 에 만들고, 서버(gateway)별 사용 승인 그룹을 관리하고, 토큰을 발급한다.
-            # 이 사용자 풀 하나로만 제한한다(다른 풀은 건드리지 못한다).
+            # MCP 접속 토큰: Entra federated 사용자를 email 로 찾고, gateway 별 사용 승인 그룹을 관리한다.
+            # 토큰 발급은 OAuth refresh(클라이언트 InitiateAuth) — AdminInitiateAuth 불필요.
             {"Sid": "McpTokenCognito", "Effect": "Allow", "Resource": [cognito_pool_arn()],
-             "Action": ["cognito-idp:AdminCreateUser", "cognito-idp:AdminGetUser", "cognito-idp:AdminSetUserPassword",
-                        "cognito-idp:AdminInitiateAuth", "cognito-idp:AdminAddUserToGroup", "cognito-idp:AdminRemoveUserFromGroup",
+             "Action": ["cognito-idp:ListUsers", "cognito-idp:AdminGetUser",
+                        "cognito-idp:AdminAddUserToGroup", "cognito-idp:AdminRemoveUserFromGroup",
                         "cognito-idp:AdminUserGlobalSignOut", "cognito-idp:CreateGroup", "cognito-idp:GetGroup"]},
             # AWS Agent Registry (agent-registry 네임스페이스). BedrockAgentCoreFullAccess 는 포함하지 않는다.
             {"Sid": "RegistryRecords", "Effect": "Allow", "Resource": "*", "Action": [
@@ -1691,8 +2319,8 @@ def deploy_ecs(net: Dict[str, Any], alb: Dict[str, str], roles: Dict[str, str], 
     except ClientError:
         pass
 
+    cfg = load_config()
     env = {
-        "GOOGLE_CLIENT_ID": read_env_file("GOOGLE_CLIENT_ID"),
         "ADMIN_EMAILS": ADMIN_EMAILS,
         "COOKIE_SECURE": "1",
         "AWS_REGION": region,
@@ -1707,21 +2335,23 @@ def deploy_ecs(net: Dict[str, Any], alb: Dict[str, str], roles: Dict[str, str], 
         "LOG_GATEWAY_BODY_TABLE": GATEWAY_BODY_LOG_TABLE,
         "GATEWAY_BODY_LOG_BUCKET": gateway_body_log_bucket(),
         "GATEWAY_BODY_LOG_REGION": GATEWAY_BODY_LOG_REGION,
-        "GATEWAY_COGNITO_USER_POOL_ID": load_config().get("gateway_cognito_user_pool_id") or GATEWAY_COGNITO_USER_POOL_ID,
-        "GATEWAY_COGNITO_REGION": load_config().get("gateway_cognito_region") or GATEWAY_COGNITO_REGION,
+        "GATEWAY_COGNITO_USER_POOL_ID": cfg.get("gateway_cognito_user_pool_id") or GATEWAY_COGNITO_USER_POOL_ID,
+        "GATEWAY_COGNITO_REGION": cfg.get("gateway_cognito_region") or GATEWAY_COGNITO_REGION,
         "PLAYGROUND_DDB_TABLE": PLAYGROUND_DDB_TABLE,              # Playground 대화(task) 저장소
-        "REGISTRY_ID": load_config().get("registry_id", ""),
-        "HARNESS_ARN": load_config().get("harness_arn", ""),
+        "REGISTRY_ID": cfg.get("registry_id", ""),
+        "HARNESS_ARN": cfg.get("harness_arn", ""),
         "GATEWAY_REGIONS": read_env_file("GATEWAY_REGIONS"),
-        # MCP 접속 토큰(Cognito). config.json 은 이미지에 없으므로 환경 변수로 전달한다
-        "COGNITO_USER_POOL_ID": load_config().get("cognito_user_pool_id", ""),
-        "COGNITO_CLIENT_ID": load_config().get("cognito_client_id", ""),
-        "COGNITO_REGION": load_config().get("cognito_region", ""),
-        # Hosted UI 도메인(Claude Code OAuth·사용 방법 예제). prefix 가 아니라 전체 호스트명.
-        "COGNITO_DOMAIN": load_config().get("cognito_domain", ""),
+        # Cognito Hosted UI + Entra federation (포털 로그인·MCP JWT)
+        "COGNITO_USER_POOL_ID": cfg.get("cognito_user_pool_id", ""),
+        "COGNITO_CLIENT_ID": cfg.get("cognito_client_id", ""),
+        "COGNITO_REGION": cfg.get("cognito_region", ""),
+        "COGNITO_DOMAIN": cfg.get("cognito_domain", ""),
+        "COGNITO_ISSUER_URL": cfg.get("cognito_issuer_url") or (
+            f"https://cognito-idp.{cfg.get('cognito_region', COGNITO_REGION)}.amazonaws.com/{cfg['cognito_user_pool_id']}"
+            if cfg.get("cognito_user_pool_id") else ""),
     }
-    if not env["GOOGLE_CLIENT_ID"]:
-        raise RuntimeError("GOOGLE_CLIENT_ID 가 .env 에 없습니다")
+    if not env["COGNITO_USER_POOL_ID"] or not env["COGNITO_CLIENT_ID"] or not env["COGNITO_DOMAIN"]:
+        raise RuntimeError("Cognito 가 준비되지 않았습니다. ensure_cognito() / Entra .env 를 확인하세요")
     env = {k: v for k, v in env.items() if v != ""}
     td = ecs.register_task_definition(
         family=f"task-for-{project_name}", networkMode="awsvpc", requiresCompatibilities=["FARGATE"],
@@ -2014,7 +2644,9 @@ def main() -> None:
     logger.info("HR Advisor MCP: %s (gateway target %s)",
                 hr_info.get("hr_advisor_mcp_runtime_arn"),
                 hr_info.get("hr_advisor_mcp_gateway_target_id"))
-    logger.info("할 일: Google Cloud Console → OAuth client → Authorized JavaScript origins 에 %s 추가", origin)
+    idp_uri = load_config().get("cognito_idp_redirect_uri") or ""
+    if idp_uri:
+        logger.info("할 일: Entra App Registration → Redirect URI(Web) 에 %s 추가", idp_uri)
     logger.info("(CloudFront 배포 전파에 몇 분 걸릴 수 있습니다)")
 
 

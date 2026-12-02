@@ -7,11 +7,12 @@ Prompt · MCP · Agent · Skill 을 카탈로그로 탐색·등록하고, 등록
 
 
 - 구조: FastAPI REST(`/api/*`) + React(Vite) SPA, 한 컨테이너(:8501)로 ECS 배포 (agentic-work 방식)
-- 로그인: Google. 관리자는 `ADMIN_EMAILS`(기본 `e2npark@gmail.com`), 그 외 로그인 사용자는 일반 사용자
+- 로그인: Cognito Hosted UI → **Microsoft Entra ID** (OIDC federation). 관리자는 `ADMIN_EMAILS`(기본 `e2npark@gmail.com`), 그 외 로그인 사용자는 일반 사용자
 - 저장소: **DynamoDB**(배포·로컬 공통 — 재배포해도 유지되고, 로컬에서도 서버와 같은 데이터가 보임) — 목록·설명·Registry 연결·등록자·로그인 기록. SQLite 는 **테스트에서만** 씁니다.
 
 ```
-브라우저 ─ Google ID token ─▶ POST /api/auth/google ─▶ HttpOnly 서명 쿠키
+브라우저 ─▶ GET /api/auth/login ─▶ Cognito Hosted UI ─▶ Entra ID
+        ─◀ /api/auth/callback (code+PKCE) ─▶ HttpOnly portal_session + cognito_rt
         ─ 쿠키 ─▶ /api/catalog/* , /api/chat (SSE)
                     │
                     ├─ Bedrock Prompt Management  (prompt 본문·버전)
@@ -42,7 +43,7 @@ Prompt · MCP · Agent · Skill 을 카탈로그로 탐색·등록하고, 등록
 ```mermaid
 flowchart LR
   subgraph Client["사용자"]
-    BR["브라우저<br/>Google 로그인"]
+    BR["브라우저<br/>Entra ID 로그인"]
     CC["Claude Code / Cowork<br/>MCP 클라이언트"]
   end
 
@@ -68,7 +69,7 @@ flowchart LR
   end
 
   subgraph Cognito["Cognito (us-east-1)"]
-    COG["Cognito ai-portal-users<br/>Google IdP · OAuth code flow"]
+    COG["Cognito ai-portal-users<br/>Entra OIDC IdP · OAuth code flow"]
   end
 
   subgraph WestGw["Gateway target (us-west-2)"]
@@ -107,7 +108,7 @@ flowchart LR
 
 ### MCP 사용 승인과 OAuth 흐름
 
-Gateway(`CUSTOM_JWT`)는 Cognito 토큰만 받고, **누가 이 MCP 를 써도 되는지는 포털의 승인 기록이 정합니다.** interceptor는 요청마다 DynamoDB 의 승인자 목록을 읽습니다. `tools/call` 의 target 이 승인 필요 runtime(`hr-advisor` 등)이면 **그 MCP 의** `approved_users` 만 보고, `knowledge-mcp`·`tools/list` 등은 gateway 승인(또는 묶인 runtime 승인)을 봅니다. gateway 사용 승인만으로 다른 runtime target 이 열리지 않습니다. 승인을 취소하면 이미 발급된 토큰도 바로 거절됩니다.
+Gateway(`CUSTOM_JWT`)는 Cognito JWT 로 신원을 확인합니다. **Gateway 자체는 사용 신청이 없고**, JWT 로그인만으로 `knowledge-mcp` 등 기본 target 과 `tools/list` 를 쓸 수 있습니다. interceptor는 **승인 필요 runtime**(`hr-advisor` 등)의 `tools/call`·목록 노출만 DynamoDB `approved_users` 로 막습니다. 해당 runtime 사용을 취소하면 이미 발급된 토큰이 있어도 그 target 은 바로 거절됩니다.
 
 ```mermaid
 sequenceDiagram
@@ -117,7 +118,7 @@ sequenceDiagram
   participant D as DynamoDB
   actor A as 승인자
   participant C as Claude Code
-  participant G as Cognito (Google)
+  participant G as Cognito (Entra)
   participant W as Gateway
   participant I as interceptor
 
@@ -126,7 +127,7 @@ sequenceDiagram
   A->>P: 승인
   P->>D: USAGE# APPROVED + MCP 항목 approved_users 갱신
   U->>C: claude mcp add … --client-id … --callback-port 8484
-  C->>G: 브라우저 로그인 (Google federation)
+  C->>G: 브라우저 로그인 (Entra federation)
   G-->>C: code → 액세스·리프레시 토큰
   C->>W: tools/list + Bearer
   W->>I: REQUEST (헤더 전달)
@@ -148,8 +149,8 @@ sequenceDiagram
 Claude Code / harness ─ Bearer ─▶ gw-ai-portal ─▶ interceptor(승인) ─▶ HR Advisor MCP ─▶ Aurora (Data API)
 ```
 
-- **설치**: `python installer.py --hr-only`(또는 전체 설치). `--hr-only`는 **`vpc_id`와 `gw-ai-portal`(`gateway_id`)가 이미 있을 때** 동작합니다 — 없으면 먼저 `python installer.py`(또는 `--gateway-only`). Aurora HR DB + 샘플 데이터 → Docker 이미지(ECR) → AgentCore Runtime → `gw-ai-portal` target 등록. 코드는 `runtime/hr-advisor/`, 설치는 `runtime/installer_hr.py`.
-- **인증·인가**: Runtime 자체는 IAM으로 Gateway가 호출하고, **누가 쓸 수 있는지는 interceptor가 포털 `approved_users`로 검사**합니다. `approval_required` runtime이라 gateway(`gw-ai-portal`) 사용 승인만으로는 `hr-advisor___…` tools/call 이 열리지 않습니다. HR Advisor MCP 항목에 대한 사용 신청·승인이 필요합니다.
+- **설치**: `python installer.py --hr-only`(또는 전체 설치). `--hr-only`는 **`vpc_id`와 `gw-ai-portal`(`gateway_id`)가 이미 있을 때** 동작합니다 — 없으면 먼저 `python installer.py`(또는 `--gateway-only`). Aurora HR DB + 샘플 데이터 → `runtime/hr-advisor/installer.py`(IAM·ECR·Runtime) → `gw-ai-portal` target 등록. MCP만 재배포: `cd runtime/hr-advisor && python installer.py`. 제거: `python uninstaller.py`(또는 `cd runtime/hr-advisor && python uninstaller.py --yes` 로 MCP만).
+- **인증·인가**: Runtime 자체는 IAM으로 Gateway가 호출하고, **누가 쓸 수 있는지는 interceptor가 HR Advisor MCP의 `approved_users`로 검사**합니다. JWT Gateway(`gw-ai-portal`) 자체는 사용 신청이 없으며, `hr-advisor___…` tools/call 은 HR Advisor MCP 사용 신청·승인이 필요합니다.
 - **Gateway tool 이름**: `<target>___<tool>` 형태. 예: `hr-advisor___query_hr`.
 - **도구** (`runtime/hr-advisor/mcp_server_hr_advisor.py`):
 
@@ -165,7 +166,7 @@ Claude Code / harness ─ Bearer ─▶ gw-ai-portal ─▶ interceptor(승인) 
 
 | 구성 | 역할 | 코드 |
 |---|---|---|
-| FastAPI + React SPA | REST(`/api/*`), 정적 화면, Google 로그인 후 서명 쿠키 | `application/server.py`, `application/web/` |
+| FastAPI + React SPA | REST(`/api/*`), 정적 화면, Cognito→Entra 로그인 후 서명 쿠키 | `application/server.py`, `application/web/` |
 | 카탈로그·Registry 연동 | 항목 등록·동기화·승인 상태, 승인 자동화 스위치 | `catalog.py`, `approvals.py`, `policy.py` |
 | MCP·Agent 사용 신청·승인 | 신청·승인·취소, (Gateway MCP) 승인자 목록 기록 | `usage.py` |
 | MCP 접속 토큰 | Cognito 사용자·그룹·토큰 발급(API) | `mcp_token.py`, `add_user.sh` |
@@ -186,7 +187,7 @@ Claude Code / harness ─ Bearer ─▶ gw-ai-portal ─▶ interceptor(승인) 
 | 종류 | 등록 | Registry descriptor | 비고 |
 |---|---|---|---|
 | Prompt | Bedrock Prompt Management 에 저장 → 불변 버전 게시 | `CUSTOM` (본문 없이 `promptArn`·`version`·`versionArn` 포인터만) | `{{변수}}` 자동 인식. 수정 시 새 버전 게시 후 record 포인터 갱신. **사용 신청 없음** — Registry 등록(APPROVED)만 되면 «사용 가능» |
-| MCP | Endpoint URL + HTTP 헤더 직접 등록, 또는 **AgentCore Gateway 자동 가져오기** | `MCP` | 헤더 값은 목록/상세에서 마스킹. 직접 등록한 MCP 만 연결 테스트(`tools/list`). **사용 신청**: JWT Gateway·승인 필요 runtime·직접 등록 MCP 는 신청·승인 후 «사용 가능». **IAM Gateway·승인 프로세스 없는 IAM runtime**(예: `korea_weather`, `gw-websearch`)은 Registry APPROVED 만이면 신청 없이 «사용 가능»(`usage_free`). JWT Gateway 는 «MCP - OAuth 인증». **에이전트에는 IAM/JWT Gateway·직접 등록 MCP** 를 붙일 수 있음(승인 필요 runtime 은 Gateway target 이라 목록에서 숨기고 Gateway 를 고름 — [Agent에서 JWT방식 Gateway 활용하기](#agent에서-jwt방식-gateway-활용하기)) |
+| MCP | Endpoint URL + HTTP 헤더 직접 등록, 또는 **AgentCore Gateway 자동 가져오기** | `MCP` | 헤더 값은 목록/상세에서 마스킹. 직접 등록한 MCP 만 연결 테스트(`tools/list`). **사용 신청**: 승인 필요 runtime·직접 등록 MCP 는 신청·승인 후 «사용 가능». **IAM/JWT Gateway·승인 프로세스 없는 IAM runtime**(예: `gw-ai-portal`, `gw-websearch`, `korea_weather`)은 Registry APPROVED 만이면 신청 없이 «사용 가능»(`usage_free`). JWT Gateway 는 «MCP - OAuth 인증». **에이전트에는 IAM/JWT Gateway·직접 등록 MCP** 를 붙일 수 있음(승인 필요 runtime 은 Gateway target 이라 목록에서 숨기고 Gateway 를 고름 — [Agent에서 JWT방식 Gateway 활용하기](#agent에서-jwt방식-gateway-활용하기)) |
 | Agent | AgentCore harness·runtime 자동 동기화 + 직접 추가 + **에이전트 생성** | `A2A` | 설명 편집 가능. 상세에 **인증 방식(IAM/JWT)**·**사용 방법**(Python 예제) 표시, **사용 신청·승인**을 거쳐야 대화 가능(소유자도 예외 없음) |
 | Skill | Git(URL·subdirectory·credential ARN·user) 또는 S3(URI·version) | `AGENT_SKILLS` | 설명 기본값=Git/S3 정보, 등록 시 수정 가능. 이름은 소문자·숫자·하이픈으로 변환. **사용 신청 없음** — Registry 등록(APPROVED)만 되면 «사용 가능» |
 
@@ -202,7 +203,7 @@ Claude Code / harness ─ Bearer ─▶ gw-ai-portal ─▶ interceptor(승인) 
 - **내 레코드**: "내 정보"에서 내가 만든 항목을 종류·Registry 상태별로 봅니다(승인 대기·거절·초안 포함, 상태 필터, Open 으로 상세). 관리자는 "내 것 / 전체" 를 전환해 모든 사용자의 항목(소유자 포함)을 볼 수 있고, 일반 사용자의 `scope=all` 요청은 403 입니다.
 - **관리 대시보드(관리자)**: "관리" 메뉴. ① 접속 통계(접속한 사용자·최근 7일 활성·총 로그인) ② **Registry 등록 현황** — type(Prompt/MCP/Skill/Agent)별 승인·진행 상태 개수(AWS Registry 를 직접 조회) ③ **사용자 표** — 로그인 횟수·마지막 접속·소유한 항목을 type 별·상태별로 ④ 최근 접속 ⑤ **연결된 Registry**(이름·상태·인증 방식·auto-approval, 읽기 전용). 접속 기록은 **이메일·이름·시각만** 저장하고(프로필 사진 URL 은 저장 안 함) DynamoDB 에 있어 재배포해도 유지됩니다.
 - **Registry 는 하나로 고정**: 이 포털은 설치기(`installer.py`)가 만든 `ai-portal` Registry 하나만 씁니다(`REGISTRY_ID` 환경 변수, 없으면 `config.json`). 화면과 API 어디에도 Registry 를 **만들거나·목록으로 보거나·바꾸는** 기능이 없고(관리자도 불가), 예전에 화면에서 골랐던 설정값이 남아 있어도 무시합니다. 인증 방식(IAM)은 설치 때 정해집니다. 설치기는 이름으로 Registry 를 찾아 **없으면(삭제됐으면) 새로 만들고** 새 ID 를 `config.json` 에 기록합니다. 관리 화면은 연결된 Registry 를 읽기 전용(`GET /api/registry`)으로 보여줍니다.
-- **MCP·Agent 사용 신청**: (아래 설명은 MCP 기준이며 **Agent 도 같은 흐름**입니다 — API 는 `/api/{mcp|agent}/{id}/usage`, 승인 화면의 «사용 승인» 에 종류(MCP/Agent) 열이 있고, 승인 전에는 Agent 대화가 403. Gateway MCP 의 interceptor 인가·Cognito 그룹 동기화(포털 측)는 MCP 에만 해당) Registry 에 등록(APPROVED)된 MCP 는 카드·목록에 **등록** 으로 표시되고, 보는 사람이 쓸 수 있으면 **사용 가능** 으로 바뀝니다(목록 응답의 `usable` / `usage_free`). **IAM Gateway·승인 프로세스 없는 IAM runtime** 은 Registry APPROVED 만으로 «사용 가능»(사용 신청 버튼 없음). **JWT Gateway·승인 필요 runtime·직접 등록 MCP·Agent** 는 사용 신청이 승인돼야 «사용 가능». 일반 사용자가 신청이 필요한 MCP 를 열어 **사용 신청** 을 누르면(등록 완료 후에만 가능) 해당 MCP 의 reviewer·관리자에게 신청이 가고, 승인되면 테스트/연결이 열립니다. 승인 전에는 목록·상세는 보이지만 테스트/연결은 403 으로 막힙니다(**소유자도 예외 없이** 신청해서 reviewer·관리자의 승인을 받아야 쓸 수 있고, 관리자도 같으며, 승인 후 사용 취소도 모두 할 수 있습니다. interceptor도 소유자를 따로 통과시키지 않고 **target 별** `approved_users` 만 봅니다 — gateway 승인만으로 `hr-advisor` 같은 묶인 runtime 이 열리지 않음). 처리는 승인 화면의 **사용 신청** 탭(관리자는 전체, reviewer 는 자기 MCP 만). Auto-review 가 켜져 있으면 신청이 즉시 자동 승인(`[auto-review]`)됩니다. 신청은 DynamoDB(`USAGE#<id>` / 이메일)에 저장됩니다. API: `GET/POST/DELETE /api/{mcp|agent}/{id}/usage`, `GET /api/usage-requests`, `POST /api/usage-requests/{id}/{email}/decision`. **승인 메뉴**는 관리자 또는 한 record 라도 reviewer 로 지정된 일반 사용자에게 나타나며 **등록 승인**(Registry 승인 요청, 대기·승인됨·거절됨·Deprecated 탭 — **관리자만**)과 **사용 승인**(MCP 사용 신청 — 관리자·reviewer)으로 나뉩니다(관리자는 '승인자 관리' 추가, reviewer 는 사용 승인만 보임). MCP 상세 제목 오른쪽에 **사용 신청** 버튼이 있고(`usage_free` 이면 없음), 사용 가능하면 **사용 취소**(신청 중이면 신청 취소)로 바뀝니다. 사용 취소는 관리자도 할 수 있고(소유자만 대상 아님) reviewer 동의 없이 즉시 적용되고 `DELETE /api/{mcp|agent}/{id}/usage` 로 신청 내역을 지웁니다(다시 쓰려면 새로 신청). 아직 사용 신청 메일은 보내지 않습니다(화면에서만 확인).
+- **MCP·Agent 사용 신청**: (아래 설명은 MCP 기준이며 **Agent 도 같은 흐름**입니다 — API 는 `/api/{mcp|agent}/{id}/usage`, 승인 화면의 «사용 승인» 에 종류(MCP/Agent) 열이 있고, 승인 전에는 Agent 대화가 403. 승인 필요 runtime 의 interceptor 인가·Cognito 그룹 동기화(포털 측)는 MCP 에만 해당) Registry 에 등록(APPROVED)된 MCP 는 카드·목록에 **등록** 으로 표시되고, 보는 사람이 쓸 수 있으면 **사용 가능** 으로 바뀝니다(목록 응답의 `usable` / `usage_free`). **IAM/JWT Gateway·승인 프로세스 없는 IAM runtime** 은 Registry APPROVED 만으로 «사용 가능»(사용 신청 버튼 없음). **승인 필요 runtime·직접 등록 MCP·Agent** 는 사용 신청이 승인돼야 «사용 가능». 일반 사용자가 신청이 필요한 MCP 를 열어 **사용 신청** 을 누르면(등록 완료 후에만 가능) 해당 MCP 의 reviewer·관리자에게 신청이 가고, 승인되면 테스트/연결이 열립니다. 승인 전에는 목록·상세는 보이지만 테스트/연결은 403 으로 막힙니다(**소유자도 예외 없이** 신청해서 reviewer·관리자의 승인을 받아야 쓸 수 있고, 관리자도 같으며, 승인 후 사용 취소도 모두 할 수 있습니다. interceptor도 소유자를 따로 통과시키지 않고 **승인 필요 runtime** 의 `approved_users` 만 봅니다). 처리는 승인 화면의 **사용 신청** 탭(관리자는 전체, reviewer 는 자기 MCP 만). Auto-review 가 켜져 있으면 신청이 즉시 자동 승인(`[auto-review]`)됩니다. 신청은 DynamoDB(`USAGE#<id>` / 이메일)에 저장됩니다. API: `GET/POST/DELETE /api/{mcp|agent}/{id}/usage`, `GET /api/usage-requests`, `POST /api/usage-requests/{id}/{email}/decision`. **승인 메뉴**는 관리자 또는 한 record 라도 reviewer 로 지정된 일반 사용자에게 나타나며 **등록 승인**(Registry 승인 요청, 대기·승인됨·거절됨·Deprecated 탭 — **관리자만**)과 **사용 승인**(MCP 사용 신청 — 관리자·reviewer)으로 나뉩니다(관리자는 '승인자 관리' 추가, reviewer 는 사용 승인만 보임). MCP 상세 제목 오른쪽에 **사용 신청** 버튼이 있고(`usage_free` 이면 없음), 사용 가능하면 **사용 취소**(신청 중이면 신청 취소)로 바뀝니다. 사용 취소는 관리자도 할 수 있고(소유자만 대상 아님) reviewer 동의 없이 즉시 적용되고 `DELETE /api/{mcp|agent}/{id}/usage` 로 신청 내역을 지웁니다(다시 쓰려면 새로 신청). 아직 사용 신청 메일은 보내지 않습니다(화면에서만 확인).
 - **승인 자동화 (관리자가 화면에서 켜고 끔, 둘 다 기본 꺼짐)**: 관리 화면의 "승인 자동화". **Auto-approval** = 등록하면 승인 요청까지 자동으로 보냅니다(승인은 여전히 reviewer 몫). **Auto-review** = 승인 요청이 오면 reviewer·관리자의 허락 없이 **바로 APPROVED** 처리해 요청자가 즉시 쓸 수 있게 합니다(Lambda 없이 요청을 처리하는 서버 안에서 처리). 둘 다 켜면 등록만으로 사용 가능합니다. 켜는 것은 확인 창을 거치고, 변경한 관리자·시각이 기록되며, 자동 승인된 record 의 `statusReason` 은 `[auto-review] 자동 검토 (설정: <관리자>)` 로 사람의 승인(`[by 이메일]`)과 구분됩니다. 정책은 SSM `/ai-portal/policy` 에 저장되어 재배포 후에도 유지되고, **읽지 못하면 꺼짐으로 봅니다**(장애로 검토 없이 승인되는 일 방지). 자동 승인에 실패하면 `PENDING_APPROVAL` 로 남아 사람이 승인할 수 있습니다. AWS Registry 자체의 `autoApproval` 설정은 쓰지 않습니다 — 켜면 승인 사유가 비어 사람의 승인과 구분되지 않기 때문입니다(실험: 승인 요청 즉시 `APPROVED`, `statusReason` 없음).
 - **에이전트 생성 탭**: 상단 메뉴의 "내 정보" 옆 **에이전트 생성** 에서 5단계 마법사로 AgentCore **harness** 를 만듭니다. 처리 순서·API는 [Agent의 생성](#agent의-생성), JWT Gateway 제약은 [Agent에서 JWT방식 Gateway 활용하기](#agent에서-jwt방식-gateway-활용하기). ① **이름**(영문 시작, `a-z A-Z 0-9 _` 만, 최대 40자) → ② **모델·시스템 프롬프트**(모델은 **Amazon Bedrock 의 Claude** 목록에서 고르며 기본값은 Sonnet 5.5, 프롬프트는 직접 입력하거나 레지스트리의 prompt 한 개 선택) → ③ **MCP**(«사용 가능»인 것만 — IAM/JWT Gateway·직접 등록; 승인 필요 runtime 은 Gateway target 이라 목록에서 제외, Gateway 카드에 연결 MCP 이름 표시) → ④ **Skill**(레지스트리 skill 여러 개 선택) → ⑤ **인증**(IAM 또는 JWT Tokens=Cognito; JWT Gateway 를 고르면 JWT 강제) → **생성**. API: `POST /api/agents/create`, MCP 목록 `GET /api/agents/mcps`, 모델 목록 `GET /api/agents/models`.
   - **모델**: `bedrockModelConfig`(Bedrock 직접 호출)로 만들어 설치용 harness `ai_portal` 과 같은 방식입니다. AWSome AI Gateway 키·AgentCore Identity API key provider·Secrets Manager 가 필요 없습니다. (Gateway 경유 `liteLlmModelConfig` 는 `openai/…` 접두사 때문에 `/v1/chat/completions` 로 호출돼, `/v1/messages` 에만 있는 Claude 별칭이 404 가 됩니다.) 그래서 GPT·Llama 같은 Gateway 전용 모델은 고를 수 없습니다.
@@ -303,10 +304,10 @@ Cognito Access Token payload 예:
 
 1. `_email(claims)`로 이메일을 구합니다. 없으면 거절(fail-closed).
 2. `tools/call`이고 tool 이름이 `<target>___<tool>`이며 그 target이 **승인 필요 runtime**으로 묶여 있으면 → 해당 MCP의 `approved_users`만 봅니다.
-3. 그 외(`knowledge-mcp`, `tools/list` 등)는 gateway MCP의 `approved_users`를 봅니다.
-4. `tools/list`처럼 target이 비어 있으면, 이 gateway에 묶인 runtime 중 **하나라도** 승인된 사용자면 목록 조회를 허용합니다. RESPONSE에서는 tool 이름(`<target>___…`)별로 다시 걸러, 승인 필요 runtime은 그 MCP 승인자만·그 외 target은 gateway 승인자에게만 보이게 합니다.
+3. 그 외(`knowledge-mcp`, `tools/list` 등)는 **JWT 신원만으로 허용**합니다. Gateway MCP의 `approved_users`·사용 신청은 보지 않습니다.
+4. RESPONSE `tools/list`에서는 tool 이름(`<target>___…`)별로 다시 걸러, 승인 필요 runtime은 그 MCP 승인자만·그 외 target은 JWT 사용자 모두에게 보이게 합니다.
 
-Gateway ID는 `Host` 헤더의 첫 라벨(`<gateway-id>.gateway.bedrock-agentcore.<region>.amazonaws.com`)에서 읽습니다. MCP 항목 sk 매핑은 약 60초 캐시하고, `approved_users` 본문은 승인 취소 즉시 반영을 위해 ConsistentRead로 매번 읽습니다. **소유자도 예외 없이** 승인이 필요합니다.
+Gateway ID는 `Host` 헤더의 첫 라벨(`<gateway-id>.gateway.bedrock-agentcore.<region>.amazonaws.com`)에서 읽습니다. 승인 필요 runtime 매핑은 약 60초 캐시하고, `approved_users` 본문은 승인 취소 즉시 반영을 위해 ConsistentRead로 매번 읽습니다. 승인 필요 runtime은 **소유자도 예외 없이** 승인이 필요합니다.
 
 | 조건 | 결과 |
 |---|---|
@@ -339,21 +340,21 @@ Gateway ID는 `Host` 헤더의 첫 라벨(`<gateway-id>.gateway.bedrock-agentcor
 ### 흐름
 
 ```
-Claude Code ──(1) claude mcp add / /mcp 인증──▶ Cognito Hosted UI ──▶ Google 로그인
-     ▲                                                  │ (Cognito 가 Google 로 federation)
+Claude Code ──(1) claude mcp add / /mcp 인증──▶ Cognito Hosted UI ──▶ Entra ID 로그인
+     ▲                                                  │ (Cognito 가 Entra 로 federation)
      │(3) http://localhost:8484/callback 으로 code 반환 ◀─┘
      └─(2) code → 액세스/리프레시 토큰 교환 ──▶ Gateway(/mcp) ──▶ interceptor(사용 승인 확인) ──▶ target
 ```
 
-- Cognito 사용자 풀에 **Google IdP**(`ProviderName=Google`)와 앱 클라이언트의 OAuth 설정(`code` flow, scope `openid email profile`, 콜백 `http://localhost:8484/callback`)을 `installer.py` 가 만듭니다. 이미 있으면 설정을 갱신합니다.
-- Google 이메일이 토큰의 사용자로 매핑되고, interceptor가 Cognito에서 이메일을 찾은 뒤, 포털 DynamoDB MCP 항목의 **`approved_users`에 있으면** 통과시킵니다(소유자도 예외 없이 사용 승인 필요). 승인 전에는 로그인이 되어도 `tools/list`·`tools/call` 이 거절됩니다. 포털에서 MCP 사용을 먼저 신청·승인받으세요.
+- Cognito 사용자 풀에 **Entra OIDC IdP**(`ProviderName=EntraID`)와 앱 클라이언트의 OAuth 설정(`code` flow, scope `openid email profile`, 콜백 `http://localhost:8484/callback` + 포털 `/api/auth/callback`)을 `installer.py` 가 만듭니다. 이미 있으면 설정을 갱신합니다.
+- Entra 이메일이 토큰의 사용자로 매핑되면 JWT Gateway 기본 경로(`tools/list`·`knowledge-mcp` 등)는 통과합니다. **승인 필요 runtime**(`hr-advisor` 등)만 interceptor가 포털 `approved_users`를 보고, 미승인이면 해당 도구 호출·목록 노출을 거절합니다.
 - 앱 클라이언트는 secret 이 없는 public client 입니다(`--client-secret` 불필요).
 
 ### 준비
 
-1. `.env` 에 `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` 을 넣습니다(secret 은 Cognito 의 Google IdP 설정으로만 쓰이고 로그에 남기지 않습니다).
-2. Google Cloud Console 의 해당 OAuth client 에 **승인된 리디렉션 URI** 로 `https://<COGNITO_DOMAIN>/oauth2/idpresponse` 를 추가합니다(값은 `application/config.json` 의 `cognito_google_redirect_uri`).
-3. `python installer.py` 를 실행합니다. **`.env` 의 secret 을 바꿨다면 반드시 다시 실행해야** Cognito 에 반영됩니다. 반영하지 않으면 로그인 때 `invalid_client: The provided client secret is invalid`(Google 401) 가 납니다.
+1. `.env` 에 `ENTRA_CLIENT_ID`, `ENTRA_CLIENT_SECRET`, `ENTRA_OIDC_ISSUER`(예: `https://login.microsoftonline.com/<tenant-id>/v2.0`)를 넣습니다(secret 은 Cognito IdP 설정으로만 쓰이고 로그에 남기지 않습니다).
+2. Entra App Registration 의 **Redirect URI(Web)** 에 `https://<COGNITO_DOMAIN>/oauth2/idpresponse` 를 추가합니다(값은 `application/config.json` 의 `cognito_idp_redirect_uri`).
+3. `python installer.py` 를 실행합니다. **`.env` 의 secret 을 바꿨다면 반드시 다시 실행해야** Cognito 에 반영됩니다.
 4. MCP URL 은 포털의 해당 Gateway MCP 상세(또는 AgentCore 콘솔)에서, `cognito_client_id` 는 `application/config.json` 에서 확인합니다.
 
 ### Claude Code 에 등록
@@ -375,7 +376,7 @@ claude mcp add gw-ai-portal \
   --callback-port 8484
 ```
 
-등록한 뒤 Claude Code 안에서 `/mcp` → 해당 서버 → **Authenticate** 를 선택하면 브라우저가 열리고 Google 로그인 후 `Authentication successful` 이 표시됩니다. 이후 액세스 토큰은 Claude Code 가 리프레시 토큰으로 자동 갱신합니다.
+등록한 뒤 Claude Code 안에서 `/mcp` → 해당 서버 → **Authenticate** 를 선택하면 브라우저가 열리고 Microsoft(Entra ID) 로그인 후 `Authentication successful` 이 표시됩니다. 이후 액세스 토큰은 Claude Code 가 리프레시 토큰으로 자동 갱신합니다.
 
 ### 포털 화면의 "사용 방법"
 
@@ -393,7 +394,7 @@ Cognito 앱 클라이언트 ID(공개 값)는 `/api/config` 의 `cognitoClientId
 |---|---|
 | `invalid_client` / `The provided client secret is invalid` (Google 401) | Cognito 의 Google IdP 에 저장된 secret 이 틀림. `.env` 를 고친 뒤 `python installer.py` 를 다시 실행(해당 client ID 의 secret 인지도 확인) |
 | `redirect_mismatch` | 콜백 포트가 다름. `--callback-port 8484` 를 쓰고, 앱 클라이언트 콜백이 `http://localhost:8484/callback` 인지 확인 |
-| 인증은 되는데 도구가 없음 / "사용이 승인되지 않았습니다" | 포털에서 이 MCP 의 사용 신청이 `APPROVED` 가 아님. 신청·승인 후 `/mcp` 에서 재연결 |
+| 인증은 되는데 특정 도구가 없음 / "사용이 승인되지 않았습니다" | 승인 필요 runtime(예: `hr_advisor`)의 사용 신청이 `APPROVED` 가 아님. 해당 MCP 신청·승인 후 `/mcp` 에서 재연결 |
 | 인증 직후에도 도구가 보이지 않음 | `/mcp` 에서 재연결하거나 Claude Code 를 재시작 |
 | 토큰 캐시를 지우고 싶음 | `/mcp` 에서 해당 서버를 다시 인증 |
 
@@ -443,7 +444,7 @@ AgentCore harness 는 도구를 부를 때 **호출자 JWT 를 Gateway 로 passt
 
 ### 사용 절차
 
-1. Registry 에 JWT Gateway MCP(예: `gw-ai-portal`)를 등록·사용 신청·승인한다.
+1. Registry 에 JWT Gateway MCP(예: `gw-ai-portal`)를 등록한다(사용 신청 없음). 승인 필요 runtime 도구를 쓰려면 그 MCP 사용 신청·승인을 받는다.
 2. **에이전트 생성** → MCP 단계에서 해당 Gateway(또는 승인 프로세스 runtime)를 고른다 → 인증이 JWT 로 고정된다 → 생성.
 3. Agent 사용 신청을 승인받은 뒤 상세의 **테스트** 또는 **Playground** 에서 대화한다. 포털이 매 호출마다 토큰을 Gateway 에 붙인다.
 4. 포털 밖(자체 스크립트)에서 같은 harness 를 쓰려면 Cognito OAuth 로 토큰을 받아 harness 를 Bearer 로 호출하고, JWT Gateway 도구는 호출마다 `tools` 에 `remote_mcp` + Bearer 를 넣어야 한다(«사용 방법» 예제 참고). 토큰을 harness 설정에 고정하지 않는다.
@@ -491,13 +492,13 @@ python installer.py --skip-docker-build    # 이미지 재빌드 없이
   websearch gateway 의 description 은 "Websearch를 위한 AgentCore MCP gateway 입니다." 입니다. gateway 이름은 `UpdateGateway` 로 바꿀 수 없어서, 예전 이름(`gw-websearch-jwt`·`gw-websearch-iam`·`target-ai-portal-websearch`·`gw-ai-portal-jwt` 등)은 설치기가 지우지 않으므로 필요 없으면 직접 지웁니다.
 
   **interceptor**(`interceptorConfigurations`)는 Lambda `lambda-ai-portal-intercepter`(`lambda-interceptor/`, 배포 함수명 철자는 기존 그대로)를 **각 gateway 와 같은 리전에** 두고 `REQUEST`·`RESPONSE` 양쪽에 연결합니다. IAM Gateway(`gw-websearch`)는 `passRequestHeaders=false` 라 SigV4 서명 헤더는 넘기지 않고 요청을 통과시키며, JWT Gateway(`gw-ai-portal`)는 `passRequestHeaders=true` 로 승인 검사를 합니다(동작 상세는 [AgentCore Gateway Interceptor](#agentcore-gateway-interceptor), 토큰 발급은 아래 «MCP 접속 토큰» 참고). 모든 요청에 대해 CloudWatch Logs 에 **호출자**·메서드·tool 이름·인자 **이름**·응답 상태만 남깁니다. 역할은 `role-gateway-for-ai-portal-us-west-2`(인터셉터 호출 + `InvokeWebSearch`), `role-lambda-interceptor-for-ai-portal-us-west-2`. 포털 JWT gateway 의 ID/URL 만 `config.json`(`gateway_id`·`gateway_url`)에 두고, websearch gateway 는 이름으로 AWS 에서 찾아 재사용합니다. **인증 방식은 만든 뒤 바꾸지 않습니다**. **주의**: gateway 이름은 `UpdateGateway` 로 바꿀 수 없어서, 예전 이름(`gw-websearch-jwt`, `gw-websearch-iam`, `gw-ai-portal-jwt` 등)으로 만든 것은 직접 지워야 합니다.
-- **MCP 접속 토큰 (Gateway 인증 = Cognito JWT)**: `gw-ai-portal` 은 Cognito 사용자 풀 `ai-portal-users`(us-east-1)가 발급한 JWT 만 받습니다. 브라우저 로그인(OAuth)은 Cognito 가 **Google 을 Identity Provider 로 federation** 해서 처리하고([MCP - OAuth 인증](#mcp---oauth-인증) 참고), 포털·harness 테스트용 토큰은 포털 Google 로그인으로 신원을 확인한 뒤 서버가 Cognito 사용자를 만들고(`AdminCreateUser`, 비밀번호는 무작위·저장 안 함) `AdminInitiateAuth` 로 발급합니다.
+- **MCP 접속 토큰 (Gateway 인증 = Cognito JWT)**: `gw-ai-portal` 은 Cognito 사용자 풀 `ai-portal-users`(us-east-1)가 발급한 JWT 만 받습니다. 브라우저 로그인(OAuth)은 Cognito 가 **Entra ID 를 OIDC IdP 로 federation** 해서 처리하고([MCP - OAuth 인증](#mcp---oauth-인증) 참고), 포털·harness 테스트용 토큰은 Hosted UI 로그인 때 받은 **refresh_token 쿠키**로 `REFRESH_TOKEN_AUTH` 하여 access JWT 를 재발급합니다.
 
-  - **인가의 정본은 DynamoDB `approved_users`**: interceptor는 Cognito **그룹을 보지 않습니다**. JWT payload의 `sub`/`username` → `AdminGetUser`로 이메일을 구한 뒤, MCP 항목(`ITEM#mcp`)의 `data.approved_users`에 포함될 때만 통과합니다([AgentCore Gateway Interceptor](#agentcore-gateway-interceptor)). 소유자 필드나 `USAGE#` 레코드를 직접 읽지 않습니다. `USAGE#`는 포털이 신청을 저장하고, 승인·취소 때 `approved_users`를 동기화하는 용도입니다.
-  - **Cognito 그룹 `mcp:<gateway-id>`**: 포털이 승인/취소 때 그룹에 넣거나 빼는 **사본**입니다(토큰·클라이언트 연동용). 그룹만 수동으로 넣어도 interceptor는 통과시키지 않습니다 — 포털에서 사용 승인을 받아 `approved_users`에 들어가야 합니다.
+  - **인가의 정본(승인 필요 runtime)은 DynamoDB `approved_users`**: interceptor는 Cognito **그룹을 보지 않습니다**. JWT로 이메일을 구한 뒤, 승인 필요 runtime target이면 그 MCP의 `approved_users`만 봅니다. Gateway 기본 target은 JWT 신원만으로 통과합니다([AgentCore Gateway Interceptor](#agentcore-gateway-interceptor)). `USAGE#`는 포털이 runtime 등 신청을 저장하고 승인·취소 때 `approved_users`를 동기화합니다.
+  - **Cognito 그룹 `mcp:<gateway-id>`**: 토큰 발급·runtime 승인 때 넣는 **사본**입니다(토큰·클라이언트 연동용). interceptor 인가의 정본은 아닙니다.
   - **UI**: 포털 화면의 «접속 토큰» UI 는 없습니다(Claude Code 등은 OAuth). API `GET /api/mcp/{id}/token` 은 코드에 포함되어 있고, 사용 승인 전이면 403, Cognito 미설정이면 **503**입니다(배포 이미지에도 라우터는 있음).
   - **수명**: 액세스 토큰 최대 24시간, 리프레시 토큰 최대 약 10년. 발급할 때마다 새로 만들며 서버에 저장하지 않습니다.
-  - **수동**: `./add_user.sh <email> [--token]` — Cognito 사용자 생성 + 그룹 추가(관리자용). 기본 `--region` 은 스크립트상 us-east-1 이지만, JWT Gateway ID는 `config.json` 의 **`gateway_id`(us-west-2)** 를 쓰도록 `--gateway`/`config`를 확인하세요. **그룹만으로는 interceptor 통과가 안 되므로** 포털 사용 승인(또는 DB의 `approved_users`)도 맞춰야 합니다.
+  - **수동**: `./add_user.sh <email> [--token]` — Cognito 사용자 생성 + 그룹 추가(관리자용). 기본 `--region` 은 스크립트상 us-east-1 이지만, JWT Gateway ID는 `config.json` 의 **`gateway_id`(us-west-2)** 를 쓰도록 `--gateway`/`config`를 확인하세요. 승인 필요 runtime 도구는 포털 사용 승인(또는 DB의 `approved_users`)이 필요합니다.
   - **테스트**: MCP/Agent 테스트 시 포털이 실행자 토큰을 발급해 `Authorization: Bearer` 로 Gateway를 호출합니다. `ENFORCE_GROUPS=0` 이면 interceptor가 로그만 남기고 통과시킵니다.
 
 - **Registry `ai-portal`**: IAM 인증, auto-approval 꺼짐. ID 는 `application/config.json`(`registry_id`)에 기록 (us-west-2, 값은 `config.json` 의 `registry_id` 참조).
@@ -609,7 +610,7 @@ Publisher 에게 `UpdateRegistryRecordStatus` 를 주지 않으면 **자기 승�
 ## API 요약
 | | |
 |---|---|
-| `GET /api/config` · `POST /api/auth/google` · `GET /api/me` · `POST /api/auth/logout` | 인증 |
+| `GET /api/config` · `GET /api/auth/login` · `GET /api/auth/callback` · `GET /api/me` · `POST /api/auth/logout` | 인증 (Cognito→Entra) |
 | `GET /api/catalog/{kind}?q=` · `PATCH …/{id}/description` · `DELETE …/{id}` | 목록·설명·삭제 (kind = prompt\|mcp\|agent\|skill) |
 | `POST /api/prompts` · `PUT /api/prompts/{id}` · `POST …/{id}/refresh` | Prompt (Bedrock 저장·수정·재조회) |
 | `POST /api/mcp` · `POST /api/mcp/{id}/test` · `POST /api/skills` · `POST /api/agents` | MCP·Skill·Agent 등록 |
@@ -641,7 +642,7 @@ Publisher 에게 `UpdateRegistryRecordStatus` 를 주지 않으면 **자기 승�
 - **동기화 항목의 공개 범위**: AWS 에서 가져온 항목(harness·runtime·Gateway·AWS 의 prompt)은 Registry 에 등록·승인되기 전에는 승인 상태가 없어 일반 사용자에게 보이지 않습니다. 관리자가 Registry 에 등록해 승인해야 공개됩니다. 포털의 승인 상태는 "상태 확인"·승인 처리 때만 갱신되므로 AWS 콘솔에서 직접 처리하면 늦게 반영됩니다.
 - **Gateway 동기화 범위**: 기본은 `AWS_REGION`(us-west-2) + us-east-1 이며 `GATEWAY_REGIONS`(쉼표 구분)로 바꿉니다. 리전별로 독립 처리해 한 리전 조회가 실패해도 그 리전의 기존 항목은 유지됩니다(같은 Gateway ID 가 리전마다 있어도 구분됨). Gateway 의 target(도구) 목록은 아직 보여주지 않습니다.
 - **승인 요청 취소**: AWS 가 `PENDING_APPROVAL → DRAFT` 되돌림을 지원하지 않고, `REJECTED` 로 바꾸면 재제출이 막힙니다. 그래서 취소는 record 를 **삭제**하고 연결을 비웁니다(다시 등록해야 함). 이미 간 알림 메일은 회수되지 않습니다. Prompt 본문·버전은 Prompt Management 에 남습니다.
-- **승인의 의미**: Registry **등록 승인**은 검색·목록 노출만 정합니다. JWT Gateway의 **실제 호출 인가**는 interceptor가 DynamoDB `approved_users`(«MCP 사용 승인»)로 강제합니다 — Cognito 그룹만으로는 통과하지 않습니다. 메일 링크는 로그인한 관리자만 열 수 있어 전달돼도 일반 사용자는 승인할 수 없습니다.
+- **승인의 의미**: Registry **등록 승인**은 검색·목록 노출만 정합니다. JWT Gateway 기본 경로는 JWT 인증만으로 열리고, **승인 필요 runtime**의 호출 인가는 interceptor가 DynamoDB `approved_users`(«MCP 사용 승인»)로 강제합니다. 메일 링크는 로그인한 관리자만 열 수 있어 전달돼도 일반 사용자는 승인할 수 없습니다.
 - **이름 중복과 경쟁 상태**: 이름 검사와 record 생성 사이는 원자적이지 않아, 같은 이름을 거의 동시에 만들면 둘 다 검사를 통과할 수 있습니다. 이때 두 번째 등록은 AWS 가 거부하고(`registry_error`) 포털 항목은 미등록으로 남으므로 이름을 바꿔 다시 등록해야 합니다.
 - **Registry 삭제와 Prompt**: 삭제는 record 를 먼저 지워 "가리키는 대상 없는 record" 가 남지 않게 합니다.
 - **DynamoDB 규모 가정**: 목록·검색·통계를 서버에서 필터·집계하므로(Scan) 항목이 수천 건을 넘으면 GSI·집계 테이블이 필요합니다. 정수 id 는 단일 카운터(원자 증가)로 발급하며 현재 규모에서는 병목이 아닙니다. 예전 로컬 SQLite 파일(`application/data/portal.db`)의 데이터는 DynamoDB 로 이전되지 않았고 더는 쓰이지 않습니다.
@@ -664,7 +665,7 @@ Publisher 에게 `UpdateRegistryRecordStatus` 를 주지 않으면 **자기 승�
 - MCP·Skill·Agent **테스트**(harness, SSE로 도구 호출·결과 표시)
 - **Agent 사용 승인**(MCP 와 같은 신청·승인·취소)과 Agent **사용 방법** 가이드(IAM/JWT harness)
 - **에이전트 생성**(Bedrock 직접 호출, IAM/JWT Gateway MCP·Skill 연결 — JWT 는 Invoke 시 Bearer 주입)
-- **IAM MCP `usage_free`**(Registry APPROVED 만으로 사용 가능)와 인터셉터 **target 별** `approved_users` 인가
+- **Gateway(IAM·JWT)·IAM runtime `usage_free`**(Registry APPROVED 만으로 사용 가능)와 인터셉터 **승인 필요 runtime** `approved_users` 인가
 - 관리자 대시보드(접속 통계·Registry 등록 현황·사용자 표)
 - **MCP 요청 로그**(Firehose → S3 → Athena)와 관리자 «로그 확인» 화면(조회·CSV/JSON 다운로드)
 - DynamoDB 영구 저장소(삭제 보호·PITR)와 커스텀 도메인
@@ -679,10 +680,10 @@ Publisher 에게 `UpdateRegistryRecordStatus` 를 주지 않으면 **자기 승�
 ## 로컬 실행
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-cp .env.example .env     # GOOGLE_CLIENT_ID, LLM_GATEWAY_KEY 등 입력
+cp .env.example .env     # ENTRA_*, LLM_GATEWAY_KEY 등 입력
 ./run_local.sh           # http://localhost:8501  (프런트 빌드 + uvicorn)
 ```
-- Google Cloud Console → OAuth client → **Authorized JavaScript origins** 에 `http://localhost`·`http://localhost:8501` 과 배포 오리진을 추가해야 로그인됩니다. (로컬 HTTP 에서는 Referrer-Policy 가 `no-referrer` 이면 GIS 로그인이 실패할 수 있어 `strict-origin-when-cross-origin` 을 씁니다.)
+- Entra App Registration Redirect URI 에 Cognito `.../oauth2/idpresponse` 를 등록하고, Cognito 앱 클라이언트 콜백에 `http://localhost:8501/api/auth/callback` 이 포함돼 있어야 로컬 로그인이 됩니다.
 - 프런트만 개발: `cd application/web && npm run dev` (:5173, `/api` 는 :8501 로 프록시)
 - 테스트: `pip install -r requirements-dev.txt && .venv/bin/python -m pytest` (테스트는 실제 AWS 를 호출하면 실패하도록 막혀 있음). 같은 전체 테스트를 DynamoDB 구현(moto)으로 돌리려면 `TEST_STORE=dynamodb pytest --ignore=tests/test_store_parity.py`. `test_store_parity.py` 는 두 저장소가 같은 결과를 내는지 직접 비교합니다.
 - AWS 자격 증명과 리전(`AWS_REGION`, 기본 `us-west-2`)이 필요합니다.
@@ -690,8 +691,9 @@ cp .env.example .env     # GOOGLE_CLIENT_ID, LLM_GATEWAY_KEY 등 입력
 ## 환경 변수 (`.env.example`)
 | 변수 | 설명 |
 |---|---|
-| `GOOGLE_CLIENT_ID` | Google OAuth Web client ID (공개 값) |
+| `ENTRA_CLIENT_ID` / `ENTRA_CLIENT_SECRET` / `ENTRA_OIDC_ISSUER` | Cognito Entra OIDC IdP (installer). issuer 예: `https://login.microsoftonline.com/<tenant-id>/v2.0` |
 | `ADMIN_EMAILS` | 쉼표 구분 **최초 관리자** 이메일. 화면에서 지울 수 없습니다. 추가 관리자는 화면에서 관리하며 SSM `/ai-portal/admins` 에 저장됩니다 |
+| `COGNITO_USER_POOL_ID` / `COGNITO_CLIENT_ID` / `COGNITO_DOMAIN` / `COGNITO_ISSUER_URL` | 포털·MCP OAuth (installer 가 `config.json`·ECS env 에 기록) |
 | `SESSION_SIGNING_KEY` | 세션 쿠키 서명 키. 비우면 로컬에 자동 생성. ECS 는 Secrets Manager 로 주입 |
 | `COOKIE_SECURE` | https 뒤에서는 `1` |
 | `LLM_GATEWAY_URL` / `LLM_GATEWAY_KEY` | 프롬프트 테스트용 AWSome AI Gateway. 키는 서버에만 있고 브라우저로 나가지 않음 |

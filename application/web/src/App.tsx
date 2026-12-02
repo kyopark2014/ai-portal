@@ -6,7 +6,8 @@ import AdminDashboard from "./AdminDashboard";
 import AgentCreate from "./AgentCreate";
 import MyRecords from "./MyRecords";
 import { DetailModal } from "./Modals";
-import GoogleButton, { disableAutoSelect } from "./GoogleButton";
+import LoginButton from "./GoogleButton";
+import HeroVisual from "./HeroVisual";
 
 const ROLE_LABEL: Record<api.Role, string> = { admin: "관리자", user: "일반 사용자" };
 type Page = "home" | "explore" | "approvals" | "admin" | "agent";
@@ -39,14 +40,11 @@ export default function App() {
     })();
   }, []);
 
-  async function onCredential(credential: string) {
-    setError("");
-    try { setUser(await api.loginWithGoogle(credential)); }
-    catch { setError("로그인에 실패했습니다. 다시 시도하세요."); }
-  }
   async function onLogout() {
-    try { await api.logout(); } catch { /* 무시 */ }
-    disableAutoSelect();
+    try {
+      const r = await api.logout();
+      if (r.logoutUrl) { location.href = r.logoutUrl; return; }
+    } catch { /* 무시 */ }
     setUser(null);
   }
 
@@ -94,12 +92,15 @@ export default function App() {
       {error && <p className="note error" role="alert">{error}</p>}
 
       {!ready ? null : !user ? (
-        <section className="hero">
-          <h1>에이전트와 도구를<br />한곳에서 찾고 관리</h1>
-          <p>Google 계정으로 로그인하면 AWS Agent Registry의 MCP 서버, 에이전트, 스킬을 탐색하고 등록할 수 있습니다.</p>
-          {cfg?.googleClientId
-            ? <GoogleButton clientId={cfg.googleClientId} onCredential={onCredential} onError={setError} />
-            : <p className="note error">GOOGLE_CLIENT_ID 가 설정되지 않았습니다.</p>}
+        <section className="hero hero-split">
+          <div className="hero-copy">
+            <h1>에이전트와 도구를<br />한곳에서 찾고 관리</h1>
+            <p>Microsoft(Entra ID) 계정으로 로그인하면 AWS Agent Registry의 MCP 서버, 에이전트, 스킬을 탐색하고 등록할 수 있습니다.</p>
+            {cfg?.cognitoDomain
+              ? <LoginButton loginPath={cfg.loginPath || api.LOGIN_PATH} />
+              : <p className="note error">Cognito Hosted UI 가 설정되지 않았습니다.</p>}
+          </div>
+          <HeroVisual />
         </section>
       ) : page === "approvals" || openRec ? (
         user.can_review

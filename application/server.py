@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import logging
 import os
+import secrets
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
 from . import admins, agent_create, agent_test, approvals, auth, catalog, chat, db, gateway_body_logs, mcp_apps, mcp_test, mcp_token, logs, playground_api, usage
 
@@ -28,13 +28,12 @@ app = FastAPI(
 #   (agentic-work b19eda4 와 동일).
 _CONTENT_SECURITY_POLICY = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline' https://accounts.google.com https://apis.google.com; "
+    "script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
     "img-src 'self' data: blob: https:; "
     "font-src 'self' data: https://fonts.gstatic.com; "
-    "connect-src 'self' https://accounts.google.com https://oauth2.googleapis.com "
-    "https://www.googleapis.com; "
-    "frame-src 'self' https://accounts.google.com; "
+    "connect-src 'self'; "
+    "frame-src 'self'; "
     "frame-ancestors 'none'; "
     "base-uri 'self'; "
     "form-action 'self'; "
@@ -46,7 +45,6 @@ _CONTENT_SECURITY_POLICY = (
 async def security_headers(request: Request, call_next):
     resp = await call_next(request)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
-    # no-referrer 는 localhost HTTP 에서 Google Identity Services 로그인을 깨뜨린다.
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     resp.headers.setdefault("X-Frame-Options", "DENY")
     # MCP Apps srcdoc 이 부모 CSP 를 상속하므로 script-src 'unsafe-inline' 을 반드시 포함한다.
@@ -84,44 +82,89 @@ def health():
 def public_config():
     """브라우저에 필요한 공개 값만 반환한다."""
     # cognitoClientId: 비밀이 아닌 공개 앱 클라이언트 ID(시크릿 없음). MCP '사용 방법' 예제에 들어간다.
-    return {"googleClientId": auth.google_client_id(), "projectName": "AI Portal",
-            "cognitoClientId": mcp_token.settings()["client"], "cognitoDomain": mcp_token.settings().get("domain", "")}
+    s = mcp_token.settings()
+    return {"projectName": "AI Portal", "authProvider": "entra",
+            "cognitoClientId": s["client"], "cognitoDomain": s.get("domain", ""),
+            "loginPath": "/api/auth/login"}
 
 
-class GoogleLogin(BaseModel):
-    credential: str
-
-
-@app.post("/api/auth/google")
-def login_google(body: GoogleLogin, request: Request, response: Response):
+@app.get("/api/auth/login")
+def login_start(request: Request):
+    """Cognito Hosted UI → EntraID 로 리다이렉트(PKCE)."""
+    verifier, challenge = auth.pkce_pair()
+    state = secrets.token_urlsafe(24)
+    origin = auth.portal_origin(request)
+    redirect_uri = f"{origin}/api/auth/callback"
     try:
-        claims = auth.verify_google_credential(body.credential)
+        url = auth.authorize_url(redirect_uri, state, challenge)
     except auth.AuthError as e:
-        logging.getLogger("uvicorn.error").warning("google login failed: %s", e)
-        raise HTTPException(401, "invalid google credential")
+        logging.getLogger("uvicorn.error").warning("login start failed: %s", e)
+        raise HTTPException(503, "Cognito 로그인을 시작할 수 없습니다")
+    resp = RedirectResponse(url, status_code=302)
+    secure = auth.cookie_secure(request)
+    resp.set_cookie(
+        auth.PKCE_COOKIE_NAME, auth.make_pkce_cookie(verifier, state),
+        max_age=600, httponly=True, secure=secure, samesite="lax", path="/",
+    )
+    return resp
+
+
+@app.get("/api/auth/callback")
+def login_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    """Cognito authorization code → portal_session + cognito_rt 쿠키."""
+    if error:
+        raise HTTPException(401, f"login error: {error}")
+    if not code or not state:
+        raise HTTPException(400, "missing code/state")
+    try:
+        verifier, expect_state = auth.read_pkce_cookie(request.cookies.get(auth.PKCE_COOKIE_NAME))
+    except auth.AuthError as e:
+        logging.getLogger("uvicorn.error").warning("pkce cookie: %s", e)
+        raise HTTPException(401, "login session expired")
+    if not secrets.compare_digest(state, expect_state):
+        raise HTTPException(401, "state mismatch")
+    origin = auth.portal_origin(request)
+    redirect_uri = f"{origin}/api/auth/callback"
+    try:
+        tokens = auth.exchange_code(code, redirect_uri, verifier)
+        claims = auth.verify_id_token(tokens["id_token"])
+    except auth.AuthError as e:
+        logging.getLogger("uvicorn.error").warning("login callback failed: %s", e)
+        raise HTTPException(401, "invalid cognito credential")
+    except KeyError:
+        raise HTTPException(401, "token response incomplete")
     email = claims["email"]
-    cookie = auth.make_session(email, claims.get("name") or email, claims.get("picture") or "")
-    secure = os.environ.get("COOKIE_SECURE") == "1" or request.headers.get("x-forwarded-proto") == "https"
-    response.set_cookie(
-        auth.COOKIE_NAME, cookie, max_age=auth.max_age(),
+    name = claims.get("name") or email
+    picture = claims.get("picture") or ""
+    session = auth.make_session(email, name, picture)
+    secure = auth.cookie_secure(request)
+    resp = RedirectResponse(f"{origin}/", status_code=302)
+    resp.set_cookie(
+        auth.COOKIE_NAME, session, max_age=auth.max_age(),
         httponly=True, secure=secure, samesite="lax", path="/",
     )
-    try:    # 접속 기록(통계용)은 로그인을 막지 않는다. 이메일·이름만 저장한다.
-        db.record_login(email, claims.get("name") or "")
+    if tokens.get("refresh_token"):
+        resp.set_cookie(
+            auth.RT_COOKIE_NAME, auth.make_refresh_cookie(tokens["refresh_token"]),
+            max_age=auth.max_age(), httponly=True, secure=secure, samesite="lax", path="/",
+        )
+    resp.delete_cookie(auth.PKCE_COOKIE_NAME, path="/")
+    try:
+        db.record_login(email, name)
     except Exception:  # noqa: BLE001
         pass
-    try:    # MCP 접속용 Cognito 사용자도 만든다(신원은 위의 Google 검증). 실패해도 로그인은 막지 않는다.
-        mcp_token.ensure_user(email)
-    except Exception:  # noqa: BLE001
-        pass
-    catalog.start_sync()  # 최초 로그인 시 AWS 정보를 백그라운드로 갱신
-    return _user_json(auth.read_session(cookie))
+    catalog.start_sync()
+    return resp
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
     response.delete_cookie(auth.COOKIE_NAME, path="/")
-    return {"ok": True}
+    response.delete_cookie(auth.RT_COOKIE_NAME, path="/")
+    response.delete_cookie(auth.PKCE_COOKIE_NAME, path="/")
+    # 클라이언트가 Cognito Hosted UI 로그아웃으로 이어가도록 URL 을 돌려준다.
+    origin = auth.portal_origin(request)
+    return {"ok": True, "logoutUrl": auth.logout_url(f"{origin}/")}
 
 
 @app.get("/api/me")

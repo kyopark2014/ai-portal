@@ -1,8 +1,9 @@
 """AI Portal Gateway interceptor (lambda-ai-portal-intercepter).
 
 AgentCore Gateway `gw-ai-portal` 로 들어오는 MCP 요청(REQUEST)과 나가는 응답(RESPONSE)을 처리한다.
-REQUEST: JWT 사용자의 target 별 사용 승인을 검사해 accept / block.
-RESPONSE: tools/list 결과에서 미승인 target 의 tool 을 숨긴다.
+REQUEST: JWT 신원 확인 후, 승인 필요 runtime target 만 사용 승인을 검사해 accept / block.
+  (JWT Gateway 자체는 사용 신청이 없다 — Cognito JWT 가 곧 사용 자격. knowledge-mcp 등 기본 target 은 통과.)
+RESPONSE: tools/list 결과에서 미승인 runtime target 의 tool 을 숨긴다.
 
 로그에는 호출자(IAM principal ARN)·context 전체(자격 증명으로 보이는 키의 값은 가림)·메서드·tool 이름·인자 이름(키)·응답 상태만 남기고, 헤더(SigV4 서명)·인자 값·응답 본문은 남기지 않는다.
 실측: 이벤트는 {"interceptorInputVersion","mcp":{"gatewayRequest":{body,headers,path,httpMethod,context},"gatewayResponse":null|{...},"rawGatewayRequest"}}.
@@ -163,16 +164,11 @@ def _approved_bound_targets(gw: str, email: str) -> set[str]:
     return out
 
 
-def _any_target_approved(gw: str, email: str) -> bool:
-    """이 gateway 에 묶인 승인 필요 runtime 중 하나라도 이 사용자가 승인됐는가(tools/list 용)."""
-    return bool(_approved_bound_targets(gw, email))
-
-
 def _is_approved(claims: dict, gw: str, target: str = "") -> bool:
     """토큰 사용자가 이 요청을 쓸 수 있는가.
+    JWT 로 이메일을 알 수 있으면 gateway 기본 경로(tools/list·knowledge-mcp 등)는 허용한다.
     tools/call 의 target 이 승인 필요 runtime 이면 그 runtime 의 approved_users 만 본다.
-    그 외(knowledge-mcp·tools/list 등)는 gateway 의 approved_users(또는 묶인 runtime 승인)를 본다.
-    소유자도 예외 없이 승인 필요. 확인 못하면 False(fail-closed)."""
+    확인 못하면 False(fail-closed)."""
     try:
         email = _email(claims)
         if not email:
@@ -181,12 +177,7 @@ def _is_approved(claims: dict, gw: str, target: str = "") -> bool:
             bound = _target_item(gw, target)
             if bound is not None:
                 return email in bound["approved"]
-        item = _gateway_item(gw)
-        if item and email in item["approved"]:
-            return True
-        if not target:                                         # tools/list 등: runtime 만 승인된 사용자도 목록은 볼 수 있다
-            return _any_target_approved(gw, email)
-        return False
+        return True                                            # JWT Gateway: 기본 target·목록은 인증만으로 충분
     except Exception as e:  # noqa: BLE001  (조회 실패·권한·네트워크 모두 거절)
         log.warning(json.dumps({"interceptor": "ai-portal", "approval_lookup_failed": type(e).__name__}))
         return False
@@ -213,17 +204,18 @@ def _rpc_target(rpc: dict) -> str:
     return _tool_target(name)
 
 
-def _tool_visible(gw: str, name: str, gw_ok: bool, approved_targets: set[str]) -> bool:
-    """tools/list 항목을 이 사용자에게 보일지. 승인 필요 runtime target 이면 그 승인만, 아니면 gateway 승인."""
+def _tool_visible(gw: str, name: str, approved_targets: set[str]) -> bool:
+    """tools/list 항목을 이 사용자에게 보일지.
+    승인 필요 runtime target 이면 그 승인만, 그 외(gateway 기본 target)는 JWT 인증만으로 보인다."""
     target = _tool_target(name)
     if target and f"{gw}|{target}" in (_ids.get("targets") or {}):
         return target in approved_targets
-    return gw_ok
+    return True
 
 
 def _filter_tools_list(mcp: dict, body: dict) -> dict:
-    """tools/list 응답에서 승인된 target 의 tool 만 남긴다. IAM·비목록·ENFORCE 꺼짐은 그대로.
-    조회 실패·이메일 없음은 빈 목록(fail-closed)."""
+    """tools/list 응답에서 미승인 runtime target 의 tool 을 뺀다. IAM·비목록·ENFORCE 꺼짐은 그대로.
+    조회 실패·이메일 없음은 빈 목록(fail-closed). gateway 기본 target 은 JWT 만으로 남긴다."""
     if not ENFORCE:
         return body
     req = _rpc((mcp.get("gatewayRequest") or {}).get("body"))
@@ -243,11 +235,9 @@ def _filter_tools_list(mcp: dict, body: dict) -> dict:
         if not email:
             tools = []
         else:
-            item = _gateway_item(gw)
-            gw_ok = bool(item and email in item["approved"])
             approved = _approved_bound_targets(gw, email)
             tools = [t for t in result["tools"]
-                     if isinstance(t, dict) and _tool_visible(gw, t.get("name") or "", gw_ok, approved)]
+                     if isinstance(t, dict) and _tool_visible(gw, t.get("name") or "", approved)]
         if len(tools) != len(result["tools"]):
             log.info(json.dumps({"interceptor": "ai-portal", "tools_list_filtered": True,
                                  "before": len(result["tools"]), "after": len(tools), "gateway": gw}))
@@ -260,9 +250,8 @@ def _filter_tools_list(mcp: dict, body: dict) -> dict:
 def decide(point: str, rpc: dict, mcp: dict | None = None) -> dict:
     """흐름을 허용할지 판단한다. 반환: {"action": "accept"} 또는 {"action": "block", "message": "..."}.
 
-    JWT 인증 gateway: 토큰으로 사용자를 알아낸 뒤, 호출 target 별 승인자 목록(data.approved_users)을 본다.
-    승인 필요 runtime(target)이면 그 MCP 승인만, 아니면 gateway(또는 묶인 runtime) 승인.
-    없거나 확인할 수 없으면 거절(fail-closed). Cognito 그룹은 보지 않는다.
+    JWT 인증 gateway: 토큰으로 사용자를 알아낸 뒤, 승인 필요 runtime target 만 approved_users 를 본다.
+    그 외(knowledge-mcp·tools/list 등)는 JWT 신원만으로 통과. Cognito 그룹·gateway 사용 신청은 보지 않는다.
     IAM 인증 gateway(토큰이 없고 context.identity 가 있음)는 이 검사 대상이 아니다.
     """
     mcp = mcp or {}

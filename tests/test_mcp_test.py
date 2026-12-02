@@ -78,7 +78,7 @@ def test_requires_login_and_validates_input(env):
 def test_missing_harness_gives_actionable_503(env, monkeypatch):
     monkeypatch.delenv("HARNESS_ARN"); monkeypatch.setattr(catalog, "config_value", lambda k: "")
     iid = db.insert_item("mcp", "m", "", "a@x.com", {"endpoint": "https://e/mcp", "headers": []})
-    _grant(iid)
+    _grant(iid); db.update_item(iid, registry_status="APPROVED")
     r = client().post(f"/api/mcp/{iid}/chat", json={"session_id": "a" * 36, "messages": [{"role": "user", "content": "x"}]})
     assert r.status_code == 503 and "--harness-only" in r.json()["detail"]
     assert client().get("/api/mcp/test-status").json()["ready"] is False
@@ -123,7 +123,7 @@ def test_aws_error_is_reported_as_event(env, monkeypatch):
             raise RuntimeError("boom")
     monkeypatch.setattr(aws.boto3, "client", lambda *a, **k: RT())
     iid = db.insert_item("mcp", "m", "", "a@x.com", {"endpoint": "https://e/mcp", "headers": []})
-    _grant(iid)
+    _grant(iid); db.update_item(iid, registry_status="APPROVED")
     r = client().post(f"/api/mcp/{iid}/chat", json={"session_id": "s" * 36, "messages": [{"role": "user", "content": "go"}]})
     assert r.status_code == 200 and '"error": "boom"' in r.text
 
@@ -150,10 +150,14 @@ def test_harness_stream_keeps_text_and_tools_in_arrival_order_with_reused_block_
     assert [k for k in kinds if k] == ["t:A먼저", 'call:{"q":"1"}', "res:R1", "t:B중간", 'call:{"q":"2"}', "res:R2", "t:C끝"]
 
 
-def test_only_iam_gateways_can_be_tested_without_usage_approval(env, monkeypatch):
+def test_gateways_can_be_tested_without_usage_approval(env, monkeypatch):
+    from application import mcp_token
     class RT:
         def invoke_harness(self, **kw): raise RuntimeError("stop")
     monkeypatch.setattr(aws.boto3, "client", lambda *a, **k: RT())
+    monkeypatch.setattr(mcp_token, "grant", lambda *a, **k: None)
+    monkeypatch.setattr(mcp_token, "refresh_from_request", lambda req: "rt")
+    monkeypatch.setattr(mcp_token, "issue", lambda rt: {"access_token": "eyJ.test"})
     body = {"session_id": "s" * 36, "messages": [{"role": "user", "content": "go"}]}
     def mk(data, name):
         return db.insert_item("mcp", name, "", "a@x.com", data)                     # 소유자, 사용 승인 없음
@@ -162,6 +166,6 @@ def test_only_iam_gateways_can_be_tested_without_usage_approval(env, monkeypatch
     direct = mk({"endpoint": "https://d/mcp", "headers": []}, "direct")
     c = client("a@x.com")
     assert c.post(f"/api/mcp/{iam}/chat", json=body).status_code == 200            # IAM gateway: 승인 없이 가능
-    assert c.post(f"/api/mcp/{jwt}/chat", json=body).status_code == 403            # JWT: 사용자 토큰으로 호출하므로 승인 뒤에만
+    assert c.post(f"/api/mcp/{jwt}/chat", json=body).status_code == 200            # JWT Gateway 도 usage_free
     assert c.post(f"/api/mcp/{direct}/chat", json=body).status_code == 403         # 직접 등록한 MCP: 헤더(인증 정보) 때문에 승인 뒤에만
     assert client("b@x.com").post(f"/api/mcp/{iam}/chat", json=body).status_code == 404   # 남의 미등록 항목은 안 보인다

@@ -18,7 +18,7 @@ from typing import Any, Iterator
 
 from botocore import UNSIGNED
 from botocore.config import Config
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -174,15 +174,20 @@ def history_of(body: AgentChatIn) -> list[dict]:
 
 
 @router.post("/agents/{item_id}/chat")
-def chat(item_id: int, body: AgentChatIn, user: auth.User = Depends(auth.current_user)):
+def chat(item_id: int, body: AgentChatIn, request: Request, user: auth.User = Depends(auth.current_user)):
     history = history_of(body)
     it = catalog.visible_item(item_id, user, "agent")
     usage.require_test(it, user)             # IAM 은 승인 없이, JWT(사용자의 Cognito 토큰으로 호출)는 사용 승인 뒤에만 (볼 수 없는 항목은 404)
-    return stream_agent(it, history, body.session_id, user, prompt_id=body.prompt_id)
+    data = it.get("data") or {}
+    mcp_ids = list(data.get("mcp_ids") or [])
+    need_jwt = data.get("auth") == "JWT" or (mcp_ids and agent_create.mcp_needs_caller_jwt(mcp_ids, user))
+    rt = mcp_token.refresh_from_request(request) if need_jwt else None
+    return stream_agent(it, history, body.session_id, user, prompt_id=body.prompt_id, refresh_token=rt)
 
 
 def agent_events(it: dict, history: list[dict], session_id: str, user: auth.User,
-                 prompt_id: int | None = None, with_system: bool = True) -> Iterator[dict]:
+                 prompt_id: int | None = None, with_system: bool = True,
+                 refresh_token: str | None = None) -> Iterator[dict]:
     """agent(harness/runtime)를 호출해 정규화된 이벤트(t / tool_call / tool_result / error …)를 낸다.
 
     호출 권한 검사는 호출한 쪽에서 끝낸 뒤 부른다. 준비 상태 검사처럼 시작 전에 알 수 있는 오류는 HTTPException 으로 **바로** 던진다
@@ -202,10 +207,14 @@ def agent_events(it: dict, history: list[dict], session_id: str, user: auth.User
         for gid in agent_create.jwt_gateway_ids_for(mcp_ids, user):
             mcp_token.grant(user.email, gid)                     # 사용 승인된 사람만 여기까지 온다 → Cognito 그룹 맞춤
         if need_jwt:
-            bearer = mcp_token.issue(user.email)["access_token"]  # 이 요청에만 쓸 토큰 (저장·로그하지 않는다)
+            if not refresh_token:
+                raise HTTPException(401, "MCP 토큰을 발급하려면 다시 로그인하세요")
+            bearer = mcp_token.issue(refresh_token)["access_token"]
         tools = agent_create.invoke_tools(mcp_ids, user, bearer)
     elif need_jwt:
-        bearer = mcp_token.issue(user.email)["access_token"]
+        if not refresh_token:
+            raise HTTPException(401, "MCP 토큰을 발급하려면 다시 로그인하세요")
+        bearer = mcp_token.issue(refresh_token)["access_token"]
     baked_system = None
     if kind == "harness":
         # 호출마다 사용자 skill + doc-sharing 을 붙여, 예전에 만든 harness 에도 산출물 공유가 되게 한다.
@@ -243,9 +252,10 @@ def agent_events(it: dict, history: list[dict], session_id: str, user: auth.User
 
 
 def stream_agent(it: dict, history: list[dict], session_id: str, user: auth.User,
-                 prompt_id: int | None = None, with_system: bool = True) -> StreamingResponse:
+                 prompt_id: int | None = None, with_system: bool = True,
+                 refresh_token: str | None = None) -> StreamingResponse:
     """agent_events 를 SSE 로 중계한다(포털 테스트 화면용)."""
-    src = agent_events(it, history, session_id, user, prompt_id, with_system)     # 준비 안 된 harness 등은 여기서 HTTP 오류로 끝난다
+    src = agent_events(it, history, session_id, user, prompt_id, with_system, refresh_token=refresh_token)
     return StreamingResponse(sse_bytes(src), media_type="text/event-stream",
                              headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 

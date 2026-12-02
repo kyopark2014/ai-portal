@@ -86,9 +86,10 @@ def test_non_mcp_items_have_no_usage_request_and_stay_open(env):
     assert usage.can_use(db.get_item(p), auth.User(USER, "N", "", "user")) is True
 
 
-def test_iam_runtime_and_iam_gateway_are_usage_free(env):
-    """IAM Gateway·IAM runtime(korea_weather 등)은 Registry 등록 후 사용 신청 없이 «사용 가능».
-    동기화만 된(Registry 미등록) IAM 항목은 사용 불가."""
+def test_gateways_are_usage_free_but_all_runtimes_need_request(env):
+    """IAM/JWT Gateway 만 Registry 등록 후 사용 신청 없이 «사용 가능».
+    모든 runtime MCP(승인 프로세스 유무 무관)와 직접 등록 MCP 는 사용 신청이 필요하다.
+    동기화만 된(Registry 미등록) Gateway 는 사용 불가."""
     from application import usage
     synced = db.insert_item("mcp", "gateway-websearch", "", OWNER,
                             {"kind": "gateway", "authorizer": "AWS_IAM", "gateway_id": "gw-sync", "endpoint": "https://s"})
@@ -103,15 +104,20 @@ def test_iam_runtime_and_iam_gateway_are_usage_free(env):
     jwt_gw = db.insert_item("mcp", "gw-ai-portal", "", OWNER,
                             {"kind": "gateway", "authorizer": "CUSTOM_JWT", "gateway_id": "gw-j", "endpoint": "https://j"})
     db.update_item(jwt_gw, registry_id="REG", registry_record_id="recJWTGateway1", registry_status="APPROVED")
-    assert usage.usage_free(db.get_item(rt)) and usage.can_use(db.get_item(rt), u)
+    assert not usage.usage_free(db.get_item(rt)) and not usage.can_use(db.get_item(rt), u)
     assert usage.usage_free(db.get_item(gw)) and usage.can_use(db.get_item(gw), u)
-    assert not usage.usage_free(db.get_item(jwt_gw)) and not usage.can_use(db.get_item(jwt_gw), u)
+    assert usage.usage_free(db.get_item(jwt_gw)) and usage.can_use(db.get_item(jwt_gw), u)
     s = client(USER).get(f"/api/mcp/{rt}/usage").json()
-    assert s["can_use"] is True and s["usage_free"] is True and s["can_request"] is False
-    assert client(USER).post(f"/api/mcp/{rt}/usage").status_code == 409
+    assert s["can_use"] is False and s["usage_free"] is False and s["can_request"] is True
+    assert client(USER).post(f"/api/mcp/{rt}/usage").status_code == 200
+    jwt_s = client(USER).get(f"/api/mcp/{jwt_gw}/usage").json()
+    assert jwt_s["can_use"] is True and jwt_s["usage_free"] is True and jwt_s["can_request"] is False
+    assert client(USER).post(f"/api/mcp/{jwt_gw}/usage").status_code == 409
     items = client(USER).get("/api/catalog/mcp").json()["items"]
     weather = next(i for i in items if i["name"] == "korea_weather")
-    assert weather["usable"] is True
+    assert weather["usable"] is not True
+    jwt_card = next(i for i in items if i["name"] == "gw-ai-portal")
+    assert jwt_card["usable"] is True
     sync_card = next(i for i in client(OWNER).get("/api/catalog/mcp").json()["items"] if i["name"] == "gateway-websearch")
     assert sync_card.get("usable") is not True
     direct = mcp()
@@ -119,6 +125,7 @@ def test_iam_runtime_and_iam_gateway_are_usage_free(env):
     bound = db.insert_item("mcp", "hr", "", OWNER,
                            {"kind": "runtime", "auth": "JWT", "approval_required": True, "approval_gateway_id": "gw-j", "endpoint": "https://h"})
     db.update_item(bound, registry_id="REG", registry_record_id="recBoundHrAdv01", registry_status="APPROVED")
+    assert client(USER).get(f"/api/mcp/{bound}/usage").json()["can_request"] is True
     assert client(USER).get(f"/api/mcp/{bound}/usage").json()["can_use"] is False
 
 
@@ -279,3 +286,31 @@ def test_agent_usage_request_flow_and_iam_chat_gate(env, monkeypatch):
     client(ADMIN).post(f"/api/usage-requests/{i}/{OWNER}/decision", json={"decision": "APPROVED"})
     assert client(OWNER).post(f"/api/agents/{i}/chat", json=body).status_code == 200
     assert client(USER).delete(f"/api/agent/{i}/usage").json()["status"] == "NONE"
+
+
+def test_runtime_register_requires_gateway_and_binds_target(env, monkeypatch):
+    """Runtime MCP 등록 시 Gateway 선택이 필수이고, 선택하면 해당 Gateway 에 Target 으로 붙인다."""
+    gw = db.insert_item("mcp", "gw-team", "", OWNER,
+                        {"kind": "gateway", "authorizer": "AWS_IAM", "gateway_id": "gw-iam-1",
+                         "endpoint": "https://gw.example", "status": "READY", "region": "us-west-2"})
+    db.update_item(gw, registry_id="REG", registry_record_id="recGwTeam0001", registry_status="APPROVED")
+    rt = db.insert_item("mcp", "rt-weather", "", OWNER,
+                        {"kind": "runtime", "auth": "IAM", "endpoint": "https://rt.example/mcp",
+                         "arn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/rt", "status": "READY", "region": "us-west-2"})
+    a = client(OWNER)
+    assert a.post(f"/api/catalog/mcp/{rt}/register").status_code == 422
+    assert a.post(f"/api/catalog/mcp/{rt}/register", json={}).status_code == 422
+    bound = []
+    monkeypatch.setattr(aws, "ensure_runtime_gateway_target",
+                        lambda gid, name, endpoint, timeout=120: bound.append((gid, name, endpoint)) or "tgt-1")
+    monkeypatch.setattr(aws, "create_record",
+                        lambda rid, it: {"recordArn": "arn:aws:bedrock:us-west-2:1:registry/REG/record/recRt1", "status": "CREATING"})
+    r = a.post(f"/api/catalog/mcp/{rt}/register", json={"gateway_item_id": gw}).json()
+    assert bound == [("gw-iam-1", "rt-weather", "https://rt.example/mcp")]
+    assert r["data"]["approval_gateway_id"] == "gw-iam-1"
+    assert r["data"]["approval_gateway_item_id"] == gw
+    assert r["data"]["approval_target_id"] == "tgt-1"
+    assert r["data"]["approval_required"] is True
+    assert r["registry_record_id"]
+    gws = a.get("/api/gateways").json()["items"]
+    assert any(x["id"] == gw for x in gws)

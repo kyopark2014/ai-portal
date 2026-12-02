@@ -7,15 +7,53 @@ import ReviewerPicker from "./ReviewerPicker";
 
 export const KINDS: { kind: Kind; label: string; icon: string; blurb: string }[] = [
   { kind: "prompt", label: "Prompt", icon: "✎", blurb: "Amazon Bedrock Prompt Management" },
-  { kind: "mcp", label: "MCP", icon: "⌁", blurb: "원격 MCP 서버" },
+  { kind: "mcp", label: "MCP", icon: "⌁", blurb: "Gateway · Runtime · Custom endpoint" },
   { kind: "skill", label: "Skill", icon: "✦", blurb: "Git / S3 스킬" },
   { kind: "agent", label: "Agent", icon: "◈", blurb: "AgentCore harness · runtime" },
 ];
+
+/** MCP 하위 유형: Gateway(AgentCore), Runtime(계정 runtime MCP), Custom(endpoint 직접 등록). */
+export type McpSub = "all" | "gateway" | "runtime" | "custom";
+export const MCP_SUBS: { id: McpSub; label: string; blurb: string }[] = [
+  { id: "all", label: "All", blurb: "Gateway · Runtime · Custom endpoint" },
+  { id: "gateway", label: "Gateway", blurb: "AgentCore Gateway" },
+  { id: "runtime", label: "Runtime", blurb: "이 계정의 AgentCore runtime MCP" },
+  { id: "custom", label: "Custom", blurb: "원격 endpoint 를 직접 등록한 MCP" },
+];
+
+export function mcpSubOf(it: Item): Exclude<McpSub, "all"> {
+  const k = it.data?.kind;
+  if (k === "gateway" || k === "runtime") return k;
+  return "custom";
+}
 
 /** 카드 배지: Registry 상태를 사람이 읽는 말로. APPROVED 는 '등록'(등록 승인 완료)이다. */
 export function statusText(st: string | null, usable?: boolean): string {
   if (st === "APPROVED" && usable) return "사용 가능";      // 사용 승인·IAM MCP·Skill/Prompt(등록만) 등
   return ({ APPROVED: "등록", PENDING_APPROVAL: "승인 대기", DRAFT: "초안", REJECTED: "거절됨", DEPRECATED: "Deprecated", CREATING: "등록 중", UPDATING: "갱신 중" } as Record<string, string>)[st ?? ""] ?? (st ?? "");
+}
+
+/** runtime MCP 승인 프로세스 배지. Gateway 연결이 끝나면 «승인 완료». */
+export function runtimeApprovalBadge(d: Record<string, any> | undefined): { text: string; cls: string } | null {
+  if (!d || d.kind !== "runtime" || !d.approval_required) return null;
+  if (d.approval_gateway_id) return { text: "승인 완료", cls: "badge st-APPROVED" };
+  return { text: "승인 필요", cls: "badge st-PENDING_APPROVAL" };
+}
+
+function ApprovalBadge({ data }: { data: Record<string, any> | undefined }) {
+  const b = runtimeApprovalBadge(data);
+  return b ? <span className={b.cls}>{b.text}</span> : null;
+}
+
+/** Runtime 카드 정렬: 승인 완료 → 등록 → 그 외. 작을수록 위. */
+function runtimeCardRank(it: Item): number {
+  const d = it.data || {};
+  if (d.kind === "runtime" && d.approval_required && d.approval_gateway_id) return 0; // 승인 완료
+  if (it.registry_status === "APPROVED") return 1; // 등록
+  if (it.registry_status === "PENDING_APPROVAL") return 2;
+  if (it.registry_status === "DRAFT" || it.registry_status === "CREATING" || it.registry_status === "UPDATING") return 3;
+  if (it.registry_status) return 4;
+  return 5;
 }
 
 export function ago(ts: number): string {
@@ -29,7 +67,11 @@ export function ago(ts: number): string {
 function subtitle(it: Item): string {
   const d = it.data;
   if (it.kind === "prompt") return d.model_id || "모델 미지정";
-  if (it.kind === "mcp") return d.kind === "gateway" ? `Gateway · ${d.region} · ${d.authorizer} · ${d.status}` : d.kind === "runtime" ? `runtime · ${d.auth} · ${d.status}` : d.endpoint;
+  if (it.kind === "mcp") {
+    if (d.kind === "gateway") return `Gateway · ${d.region} · ${d.authorizer} · ${d.status}`;
+    if (d.kind === "runtime") return `Runtime · ${d.auth} · ${d.status}`;
+    return `Custom · ${d.endpoint || ""}`;
+  }
   if (it.kind === "agent") return `${d.agent_type ?? "custom"}${d.status ? " · " + d.status : ""}`;
   return d.source_label || "";
 }
@@ -71,7 +113,9 @@ function CardMenu({ name, canDelete, onOpen, onDelete, onReviewer }: { name: str
 
 const KIND_KEY = "ai-portal.explore.kind";
 const VIEW_KEY = "ai-portal.explore.view";
+const MCP_SUB_KEY = "ai-portal.explore.mcpSub";
 const KIND_IDS: Kind[] = ["prompt", "mcp", "skill", "agent"];
+const MCP_SUB_IDS: McpSub[] = ["all", "gateway", "runtime", "custom"];
 
 function loadKind(): Kind {
   try {
@@ -87,9 +131,17 @@ function loadView(): "grid" | "list" {
   } catch { /* */ }
   return "grid";
 }
+function loadMcpSub(): McpSub {
+  try {
+    const v = localStorage.getItem(MCP_SUB_KEY);
+    if (v && (MCP_SUB_IDS as string[]).includes(v)) return v as McpSub;
+  } catch { /* */ }
+  return "all";
+}
 
 export default function Explore({ user }: { user: User }) {
   const [kind, setKindState] = useState<Kind>(loadKind);
+  const [mcpSub, setMcpSubState] = useState<McpSub>(loadMcpSub);
   const [items, setItems] = useState<Item[]>([]);
   const [q, setQ] = useState("");
   const [mine, setMine] = useState(false);
@@ -97,6 +149,10 @@ export default function Explore({ user }: { user: User }) {
   function setKind(k: Kind) {
     setKindState(k);
     try { localStorage.setItem(KIND_KEY, k); } catch { /* */ }
+  }
+  function setMcpSub(s: McpSub) {
+    setMcpSubState(s);
+    try { localStorage.setItem(MCP_SUB_KEY, s); } catch { /* */ }
   }
   function setView(v: "grid" | "list") {
     setViewState(v);
@@ -147,10 +203,47 @@ export default function Explore({ user }: { user: User }) {
     return () => { alive = false; };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const shown = useMemo(() => (mine ? items.filter((i) => i.owner === user.email) : items), [items, mine, user.email]);
+  const shown = useMemo(() => {
+    let list = items;
+    if (kind === "mcp" && mcpSub !== "all") list = list.filter((i) => mcpSubOf(i) === mcpSub);
+    if (mine) list = list.filter((i) => i.owner === user.email);
+    return [...list].sort((a, b) => {
+      // Runtime: 승인 완료 → 등록 → 나머지
+      if (kind === "mcp" && mcpSub === "runtime") {
+        const ra = runtimeCardRank(a), rb = runtimeCardRank(b);
+        if (ra !== rb) return ra - rb;
+      } else {
+        // 그 외: «사용 가능» 을 위에
+        const ua = a.usable ? 1 : 0, ub = b.usable ? 1 : 0;
+        if (ua !== ub) return ub - ua;
+      }
+      return (a.name || "").localeCompare(b.name || "", undefined, { sensitivity: "base" });
+    });
+  }, [items, kind, mcpSub, mine, user.email]);
   const meta = KINDS.find((k) => k.kind === kind)!;
+  const mcpMeta = MCP_SUBS.find((s) => s.id === mcpSub)!;
+  const blurb = kind === "mcp" ? mcpMeta.blurb : meta.blurb;
 
-  function onDelete(it: Item) {
+  async function onDelete(it: Item) {
+    const doRemove = async () => {
+      try { await api.remove(it.kind, it.id); setNotice({ ok: true, text: `"${it.name}" 을(를) 삭제했습니다.` }); load(); }
+      catch (e: any) { setNotice({ ok: false, text: `삭제 실패: ${e.message}` }); }
+    };
+    if (it.kind === "mcp" && it.data?.kind === "gateway") {
+      setNotice({ ok: true, text: `"${it.name}" target 목록을 불러오는 중…` });
+      try {
+        const { targets } = await api.listMcpGatewayTargets(it.id);
+        setNotice(null);
+        setAsk({
+          title: `"${it.name}" Gateway를 삭제할까요?`,
+          lines: api.gatewayDeleteLines(targets, { registry: !!it.registry_record_id }),
+          confirmLabel: "삭제", danger: true, onConfirm: doRemove,
+        });
+      } catch (e: any) {
+        setNotice({ ok: false, text: `target 목록 조회 실패: ${e.message}` });
+      }
+      return;
+    }
     setAsk({
       title: `"${it.name}" 을(를) 삭제할까요?`,
       lines: [
@@ -158,11 +251,7 @@ export default function Explore({ user }: { user: User }) {
         ...(it.source === "aws" ? ["AWS에서 가져온 항목이라 포털 목록에서만 지워지며, 다음 동기화 때 다시 나타날 수 있습니다."] : []),
         ...(it.registry_record_id ? ["Agent Registry의 record도 함께 삭제됩니다."] : []),
         "이 작업은 되돌릴 수 없습니다."],
-      confirmLabel: "삭제", danger: true,
-      onConfirm: async () => {
-        try { await api.remove(it.kind, it.id); setNotice({ ok: true, text: `"${it.name}" 을(를) 삭제했습니다.` }); load(); }
-        catch (e: any) { setNotice({ ok: false, text: `삭제 실패: ${e.message}` }); }
-      },
+      confirmLabel: "삭제", danger: true, onConfirm: doRemove,
     });
   }
 
@@ -186,7 +275,7 @@ export default function Explore({ user }: { user: User }) {
         <button type="button" className="btn ghost" onClick={resync} disabled={sync?.running}>새로고침</button>
       </div>
 
-      <div className="tabs" role="tablist">
+      <div className="tabs" role="tablist" aria-label="종류">
         {KINDS.map((k) => (
           <button key={k.kind} role="tab" aria-selected={k.kind === kind} className={`tab ${k.kind === kind ? "on" : ""}`}
             onClick={() => { setKind(k.kind); setQ(""); }}>
@@ -194,17 +283,32 @@ export default function Explore({ user }: { user: User }) {
           </button>
         ))}
       </div>
-      <p className="sub">{meta.blurb}</p>
+      {kind === "mcp" && (
+        <div className="tabs sub-tabs" role="tablist" aria-label="MCP 유형">
+          {MCP_SUBS.map((s) => (
+            <button key={s.id} role="tab" aria-selected={s.id === mcpSub} className={`tab ${s.id === mcpSub ? "on" : ""}`}
+              onClick={() => setMcpSub(s.id)}>
+              {s.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="sub">{blurb}</p>
 
       <div className="toolbar">
-        <input className="search" type="search" placeholder={`${meta.label} 검색`} aria-label="검색"
+        <input className="search" type="search" placeholder={`${kind === "mcp" && mcpSub !== "all" ? mcpMeta.label : meta.label} 검색`} aria-label="검색"
           value={q} onChange={(e) => setQ(e.target.value)} />
         <button type="button" className={`chip ${mine ? "on" : ""}`} aria-pressed={mine} onClick={() => setMine(!mine)}>내가 만든 것</button>
         <div className="seg" role="group" aria-label="보기 방식">
           <button type="button" aria-pressed={view === "list"} className={view === "list" ? "on" : ""} onClick={() => setView("list")}>목록</button>
           <button type="button" aria-pressed={view === "grid"} className={view === "grid" ? "on" : ""} onClick={() => setView("grid")}>카드</button>
         </div>
-        <button type="button" className="btn" onClick={() => setCreating(true)}>+ 등록</button>
+        {/* Gateway·Runtime 은 AWS 동기화로 들어오고, +등록 은 Custom(endpoint) 만 추가한다. */}
+        {(kind !== "mcp" || mcpSub === "all" || mcpSub === "custom") && (
+          <button type="button" className="btn" onClick={() => setCreating(true)}>
+            {kind === "mcp" ? "+ Custom 등록" : "+ 등록"}
+          </button>
+        )}
       </div>
 
       {notice && <p className={`note ${notice.ok ? "ok" : "error"}`} role="status">{notice.text}
@@ -212,7 +316,9 @@ export default function Explore({ user }: { user: User }) {
       {err && <p className="note error" role="alert">{err}</p>}
       {loading ? <p className="sub">불러오는 중…</p> : shown.length === 0 ? (
         <div className="empty-box">
-          <p>{q || mine ? "조건에 맞는 항목이 없습니다." : `등록된 ${meta.label}이(가) 없습니다.`}</p>
+          <p>{q || mine || (kind === "mcp" && mcpSub !== "all")
+            ? "조건에 맞는 항목이 없습니다."
+            : `등록된 ${meta.label}이(가) 없습니다.`}</p>
         </div>
       ) : (
       view === "grid" ? (
@@ -232,7 +338,7 @@ export default function Explore({ user }: { user: User }) {
               </div>
               <footer>
                 <span title="상태가 바뀐 시각">{ago(it.status_at ?? it.updated_at)}</span>
-                {it.kind === "mcp" && it.data.kind === "runtime" && it.data.approval_required && <span className="badge st-PENDING_APPROVAL">승인 필요</span>}
+                {it.kind === "mcp" && <ApprovalBadge data={it.data} />}
                 {it.registry_status && <span className={`badge st-${it.registry_status}`}>{statusText(it.registry_status, it.usable)}</span>}
               </footer>
             </article>
@@ -250,7 +356,7 @@ export default function Explore({ user }: { user: User }) {
                 <div className="hint mono sm clip">{subtitle(it)}</div></td>
               <td className="nw">{ago(it.status_at ?? it.updated_at)}</td>
               <td className="nw">
-                {it.kind === "mcp" && it.data.kind === "runtime" && it.data.approval_required && <span className="badge st-PENDING_APPROVAL">승인 필요</span>}
+                {it.kind === "mcp" && <ApprovalBadge data={it.data} />}
                 {it.registry_status && <span className={`badge st-${it.registry_status}`}>{statusText(it.registry_status, it.usable)}</span>}
               </td>
               <td className="nw"><div className="acts">
@@ -266,7 +372,9 @@ export default function Explore({ user }: { user: User }) {
       {ask && <ConfirmDialog spec={ask} onClose={() => setAsk(null)} />}
       {reviewerFor && <ReviewerPicker item={reviewerFor} onClose={() => setReviewerFor(null)} />}
       {creating && <CreateModal kind={kind} onClose={() => setCreating(false)} onDone={(r) => {
-        setCreating(false); load();
+        setCreating(false);
+        if (kind === "mcp") setMcpSub("custom");
+        load();
         setNotice(r.registry_error
           ? { ok: false, text: `"${r.name}" 을(를) 저장했지만 Registry 등록은 실패했습니다: ${r.registry_error}. 상세 화면에서 다시 시도할 수 있습니다.` }
           : { ok: true, text: `"${r.name}" 을(를) 등록했습니다${r.kind === "prompt" ? " (Prompt Management 저장 + 버전 게시)" : ""} · Registry ${r.registry_status ?? ""}` });

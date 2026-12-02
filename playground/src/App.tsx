@@ -3,7 +3,7 @@ import * as api from "./api";
 import type { AgentMeta, Message, StreamEvent, Task, ToolEvent, User } from "./api";
 import { AlertDialog } from "./AlertDialog";
 import { AgentIcon, CloseIcon, LogoutIcon, MenuIcon, NewTaskIcon, ThemeIcon } from "./icons";
-import GoogleButton, { disableAutoSelect } from "./GoogleButton";
+import LoginButton from "./GoogleButton";
 import { MessageBubble } from "./MessageBubble";
 import { ChatInput, type QueuedMessage } from "./ChatInput";
 import { TaskListItem } from "./TaskListItem";
@@ -432,15 +432,14 @@ export default function App() {
     await dispatch(taskId, item.text);
   };
 
-  async function onCredential(credential: string) {
-    setError("");
-    try { setUser(await api.loginWithGoogle(credential)); } catch { setError("로그인에 실패했습니다. 다시 시도하세요."); }
-  }
   async function onLogout() {
     abortAllTasks(); pendingSteer.current = null;
     queuedRef.current = {}; setQueued({}); setPaused({});
-    try { await api.logout(); } catch { /* 무시 */ }
-    disableAutoSelect(); setUser(null); setAgents(null); setTasks([]); setMessages([]); setTaskId(null);
+    try {
+      const r = await api.logout();
+      if (r.logoutUrl) { location.href = r.logoutUrl; return; }
+    } catch { /* 무시 */ }
+    setUser(null); setAgents(null); setTasks([]); setMessages([]); setTaskId(null);
   }
 
   if (!ready) return <div className="boot-loading">Loading…</div>;
@@ -449,10 +448,11 @@ export default function App() {
       <div className="auth-screen">
         <div className="auth-card">
           <h1>AI Portal <span>Playground</span></h1>
-          <p>AI Portal에서 사용 승인을 받은 agent를 대화로 시험해 봅니다. Google 계정으로 로그인하세요.</p>
+          <p>AI Portal에서 사용 승인을 받은 agent를 대화로 시험해 봅니다. Microsoft(Entra ID) 계정으로 로그인하세요.</p>
           {error && <p className="modal-error" role="alert">{error}</p>}
-          {cfg?.googleClientId ? <GoogleButton clientId={cfg.googleClientId} onCredential={onCredential} onError={setError} />
-            : <p className="modal-error">GOOGLE_CLIENT_ID 가 설정되지 않았습니다.</p>}
+          {cfg?.cognitoDomain
+            ? <LoginButton loginPath={cfg.loginPath || "/api/auth/login"} />
+            : <p className="modal-error">Cognito Hosted UI 가 설정되지 않았습니다.</p>}
         </div>
       </div>);
   }

@@ -19,7 +19,7 @@ export default function GatewayBodyLogViewer() {
   const [note, setNote] = useState("");
   const [bucket, setBucket] = useState("");
   const [f, setF] = useState({
-    start: daysAgo(6), end: ymd(new Date()), user: "", model: "",
+    start: daysAgo(1), end: ymd(new Date()), user: "", model: "",
     status: "", provider: "", client: "", streaming: "",
   });
   const [phase, setPhase] = useState<"idle" | "running" | "done" | "failed">("idle");
@@ -154,14 +154,15 @@ export default function GatewayBodyLogViewer() {
           <p className="hint">
             요청자 상위: {byUser.map(([u, n]) => `${u} (${n})`).join(", ") || "-"} · 스캔 {kb(meta.scanned)}
             {meta.truncated ? " · 화면에는 최근 500건만 표시합니다." : ""}
+            {" · 행을 클릭하면 요청·응답 본문(및 prompt)을 불러옵니다."}
           </p>
           <div className="tablewrap"><table className="lv-table">
             <thead><tr>
-              <th>시간</th><th>요청자</th><th>Prompt</th><th>Model</th><th>Status</th><th>Stream</th><th>Provider</th><th>Client</th>
+              <th>시간</th><th>요청자</th><th>Model</th><th>Status</th><th>Stream</th><th>Provider</th><th>Client</th>
             </tr></thead>
             <tbody>
               {rows.length === 0 && (
-                <tr><td colSpan={8} className="empty">
+                <tr><td colSpan={7} className="empty">
                   조건에 맞는 로그가 없습니다. Firehose 버퍼(~1분) 때문에 방금 호출은 잠시 뒤에 보입니다.
                 </td></tr>
               )}
@@ -170,10 +171,6 @@ export default function GatewayBodyLogViewer() {
                   title="클릭하면 요청·응답 본문을 봅니다">
                   <td className="lv-time">{local(r.requested_at)}</td>
                   <td>{who(r)}</td>
-                  <td style={{ maxWidth: 360, whiteSpace: "pre-wrap", wordBreak: "break-word",
-                    display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                    {r.prompt_preview || <span className="hint">-</span>}
-                  </td>
                   <td>{r.model_alias || "-"}</td>
                   <td className="lv-result">
                     {r.status === "success" ? <span className="badge st-APPROVED">success</span>

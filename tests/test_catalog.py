@@ -220,6 +220,44 @@ def test_delete_unregistered_item_skips_registry(env, monkeypatch):
     assert a.delete(f"/api/catalog/mcp/{iid}").json()["deleted"] == []
 
 
+def test_delete_gateway_mcp_removes_aws_gateway(env, monkeypatch):
+    deleted = []
+    monkeypatch.setattr(aws, "delete_gateway", lambda gid, reg=None: deleted.append((gid, reg)))
+    admin = client("e2npark@gmail.com")
+    iid = db.insert_item(
+        "mcp", "document-ai", "MCP gateway", "aws",
+        {"kind": "gateway", "gateway_id": "document-ai-xyz", "region": "us-west-2", "authorizer": "AWS_IAM"},
+        source="aws", ext_id="gateway:us-west-2:document-ai-xyz")
+    r = admin.delete(f"/api/catalog/mcp/{iid}")
+    assert r.status_code == 200 and "gateway" in r.json()["deleted"]
+    assert deleted == [("document-ai-xyz", "us-west-2")]
+    assert db.get_item(iid) is None
+
+
+def test_list_mcp_gateway_targets(env, monkeypatch):
+    monkeypatch.setattr(aws, "list_gateway_targets", lambda gid, reg=None: [
+        {"name": "doc-sharing", "target_id": "T1", "status": "READY"},
+        {"name": "knowledge-mcp", "target_id": "T2", "status": "READY"},
+    ])
+    admin = client("e2npark@gmail.com")
+    iid = db.insert_item(
+        "mcp", "gw", "", "aws",
+        {"kind": "gateway", "gateway_id": "gw-1", "region": "us-west-2"},
+        source="aws", ext_id="gateway:us-west-2:gw-1")
+    r = admin.get(f"/api/catalog/mcp/{iid}/targets")
+    assert r.status_code == 200
+    assert [t["name"] for t in r.json()["targets"]] == ["doc-sharing", "knowledge-mcp"]
+    custom = admin.post("/api/mcp", json={"name": "c", "endpoint": "https://e.example/mcp"}).json()["id"]
+    assert admin.get(f"/api/catalog/mcp/{custom}/targets").status_code == 422
+
+
+def test_delete_custom_mcp_skips_aws_gateway(env, monkeypatch):
+    monkeypatch.setattr(aws, "delete_gateway", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no gateway delete")))
+    a = client("a@x.com")
+    iid = a.post("/api/mcp", json={"name": "m", "endpoint": "https://e.example/mcp"}).json()["id"]
+    assert a.delete(f"/api/catalog/mcp/{iid}").json()["deleted"] == []
+
+
 class _RegStatus(_Reg):
     def __init__(self, status):
         super().__init__()
@@ -245,13 +283,50 @@ def test_cancel_pending_deletes_record_and_allows_reregister(env, monkeypatch):
     assert a.post(f"/api/catalog/prompt/{pid}/register").json()["registry_record_id"] == "rec1"   # 다시 등록 가능
 
 
-@pytest.mark.parametrize("status", ["APPROVED", "REJECTED", "DRAFT"])
-def test_cancel_refused_when_not_pending(env, monkeypatch, status):
+@pytest.mark.parametrize("status", ["APPROVED", "DRAFT"])
+def test_cancel_approved_or_draft_deletes_record(env, monkeypatch, status):
+    """등록(APPROVED)·초안(DRAFT) 도 등록 취소로 record 를 지울 수 있다."""
+    a, pid, reg, _ = _pending_prompt(env, monkeypatch, status)
+    r = a.post(f"/api/catalog/prompt/{pid}/registry/cancel").json()
+    assert reg.deleted == ["rec1"] and r["registry_record_id"] is None and r["registry_status"] is None
+
+
+@pytest.mark.parametrize("status", ["REJECTED", "DEPRECATED"])
+def test_cancel_refused_when_rejected_or_deprecated(env, monkeypatch, status):
     a, pid, reg, _ = _pending_prompt(env, monkeypatch, status)
     resp = a.post(f"/api/catalog/prompt/{pid}/registry/cancel")
     assert resp.status_code == 409 and status in resp.json()["detail"] and reg.deleted == []
     item = a.get("/api/catalog/prompt").json()["items"][0]
     assert item["registry_status"] == status and item["registry_record_id"] == "rec1"   # 낡은 캐시 보정
+
+
+def test_admin_cancel_approved_runtime_clears_usage(env, monkeypatch):
+    """관리자가 Runtime MCP 등록을 취소하면 사용 신청도 지워지고 일반 사용자에게 숨겨진다."""
+    from application import usage
+    admin, user = client("e2npark@gmail.com"), client("a@x.com")
+    iid = db.insert_item(
+        "mcp", "korea_weather", "", "aws",
+        {"kind": "runtime", "auth": "IAM", "approval_required": False, "endpoint": "https://w", "arn": "arn:x", "approved_users": ["a@x.com"]},
+        source="aws", ext_id="runtime:weather")
+    db.update_item(iid, registry_id="REG", registry_record_id="recRt1", registry_status="APPROVED")
+    db.put_usage_request(iid, "a@x.com", "PENDING")
+    db.put_usage_request(iid, "a@x.com", "APPROVED", decided_by="admin", reason="ok")
+    assert usage.can_use(db.get_item(iid), auth.User("a@x.com", "N", "", "user"))
+    assert iid in [x["id"] for x in user.get("/api/catalog/mcp").json()["items"]]
+
+    class _RegDel:
+        deleted = []
+        def get_registry_record(self, **k): return {"status": "APPROVED"}
+        def delete_registry_record(self, registryId, recordId): self.deleted.append(recordId)
+    reg = _RegDel()
+    monkeypatch.setattr(aws, "registry_client", lambda: reg)
+    monkeypatch.setattr(usage, "sync_group", lambda *a, **k: "")
+    r = admin.post(f"/api/catalog/mcp/{iid}/registry/cancel").json()
+    assert reg.deleted == ["recRt1"] and r["registry_record_id"] is None
+    assert db.list_usage_requests(item_id=iid) == []
+    assert (db.get_item(iid)["data"].get("approved_users") or []) == []
+    assert iid not in [x["id"] for x in user.get("/api/catalog/mcp").json()["items"]]
+    assert iid in [x["id"] for x in admin.get("/api/catalog/mcp").json()["items"]]
 
 
 def test_cancel_permission_and_missing_record(env, monkeypatch):

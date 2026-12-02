@@ -177,7 +177,8 @@ def test_status_results_enrich_email(env):
     assert r["rows"][0]["user_email"] == "user@example.com"
     assert r["rows"][0]["model_alias"] == "claude-sonnet-5"
     assert r["rows"][0]["is_streaming"] is True
-    assert r["rows"][0]["prompt_preview"] == "서울 날씨는?"
+    # 목록은 S3 본문을 읽지 않음(504 방지). prompt 는 /detail 에서만.
+    assert r["rows"][0].get("prompt_preview") is None
     assert "prompt_preview" in r["columns"]
 
 

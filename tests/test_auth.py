@@ -9,31 +9,43 @@ from application import auth, server
 @pytest.fixture(autouse=True)
 def env(monkeypatch):
     monkeypatch.setenv("SESSION_SIGNING_KEY", "test-key")
-    monkeypatch.setenv("GOOGLE_CLIENT_ID", "cid")
     monkeypatch.setenv("ADMIN_EMAILS", "e2npark@gmail.com")
+    monkeypatch.setenv("COGNITO_CLIENT_ID", "cid")
+    monkeypatch.setenv("COGNITO_DOMAIN", "example.auth.us-east-1.amazoncognito.com")
+    monkeypatch.setenv("COGNITO_ISSUER_URL", "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_x")
+    monkeypatch.setenv("COGNITO_USER_POOL_ID", "us-east-1_x")
     monkeypatch.setattr(auth, "_key", None)
     monkeypatch.setattr(server.catalog, "start_sync", lambda force=False: False)
 
 
-def login(client, email, monkeypatch):
-    monkeypatch.setattr(auth, "verify_google_credential",
-                        lambda c: {"email": email, "name": "N", "picture": ""})
-    return client.post("/api/auth/google", json={"credential": "x"})
+def _finish_login(client, email, monkeypatch):
+    """callback 경로를 mock 해 세션 쿠키를 세팅한다."""
+    monkeypatch.setattr(auth, "read_pkce_cookie", lambda c: ("verifier", "state"))
+    monkeypatch.setattr(auth, "exchange_code", lambda *a, **k: {
+        "id_token": "idt", "refresh_token": "rt-value",
+    })
+    monkeypatch.setattr(auth, "verify_id_token", lambda t: {"email": email, "name": "N", "picture": ""})
+    return client.get("/api/auth/callback", params={"code": "c", "state": "state"}, follow_redirects=False)
 
 
 def test_admin_and_user_roles(monkeypatch):
     c = TestClient(server.app)
     assert c.get("/api/me").status_code == 401
-    assert login(c, "E2NPark@gmail.com", monkeypatch).json()["role"] == "admin"
+    r = _finish_login(c, "E2NPark@gmail.com", monkeypatch)
+    assert r.status_code == 302
+    assert c.get("/api/me").json()["role"] == "admin"
     assert c.get("/api/admin/ping").status_code == 200
     c2 = TestClient(server.app)
-    assert login(c2, "someone@example.com", monkeypatch).json()["role"] == "user"
+    _finish_login(c2, "someone@example.com", monkeypatch)
+    assert c2.get("/api/me").json()["role"] == "user"
     assert c2.get("/api/admin/ping").status_code == 403
 
 
-def test_invalid_google_credential_rejected():
+def test_invalid_callback_rejected(monkeypatch):
     c = TestClient(server.app)
-    assert c.post("/api/auth/google", json={"credential": "garbage"}).status_code == 401
+    monkeypatch.setattr(auth, "read_pkce_cookie", lambda cookie: ("v", "state"))
+    monkeypatch.setattr(auth, "exchange_code", lambda *a, **k: (_ for _ in ()).throw(auth.AuthError("bad")))
+    assert c.get("/api/auth/callback", params={"code": "c", "state": "state"}).status_code == 401
 
 
 def test_tampered_and_expired_session():
@@ -54,6 +66,16 @@ def test_tampered_and_expired_session():
 
 def test_logout_clears(monkeypatch):
     c = TestClient(server.app)
-    login(c, "a@b.com", monkeypatch)
+    _finish_login(c, "a@b.com", monkeypatch)
+    assert c.get("/api/me").status_code == 200
     c.post("/api/auth/logout")
     assert c.get("/api/me").status_code == 401
+
+
+def test_login_start_redirects(monkeypatch):
+    c = TestClient(server.app)
+    r = c.get("/api/auth/login", follow_redirects=False)
+    assert r.status_code == 302
+    assert "amazoncognito.com/oauth2/authorize" in r.headers["location"]
+    assert "identity_provider=EntraID" in r.headers["location"]
+    assert auth.PKCE_COOKIE_NAME in r.cookies

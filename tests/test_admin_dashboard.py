@@ -32,11 +32,21 @@ def mk(kind, name, owner, status):
 
 
 # ── 접속 기록 ──
+def _mock_oidc_login(monkeypatch, email, name="N"):
+    monkeypatch.setattr(auth, "read_pkce_cookie", lambda c: ("verifier", "state"))
+    monkeypatch.setattr(auth, "exchange_code", lambda *a, **k: {"id_token": "idt", "refresh_token": "rt"})
+    monkeypatch.setattr(auth, "verify_id_token", lambda t: {"email": email, "name": name, "picture": "https://p/x.png"})
+    monkeypatch.setenv("COGNITO_CLIENT_ID", "cid")
+    monkeypatch.setenv("COGNITO_DOMAIN", "example.auth.us-east-1.amazoncognito.com")
+    monkeypatch.setenv("COGNITO_ISSUER_URL", "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_x")
+    monkeypatch.setenv("COGNITO_USER_POOL_ID", "us-east-1_x")
+
+
 def test_login_is_recorded_with_email_and_name_only(env, monkeypatch):
-    monkeypatch.setattr(auth, "verify_google_credential", lambda c: {"email": "Foo@X.com", "name": "Foo", "picture": "https://p/x.png"})
+    _mock_oidc_login(monkeypatch, "Foo@X.com", "Foo")
     c = TestClient(server.app)
-    assert c.post("/api/auth/google", json={"credential": "x"}).status_code == 200
-    c.post("/api/auth/google", json={"credential": "x"})
+    assert c.get("/api/auth/callback", params={"code": "c", "state": "state"}, follow_redirects=False).status_code == 302
+    c.get("/api/auth/callback", params={"code": "c", "state": "state"}, follow_redirects=False)
     rows = db.recent_logins(10)                                                          # 저장소와 무관하게 공개 함수로 확인
     assert [r["email"] for r in rows] == ["foo@x.com", "foo@x.com"] and rows[0]["name"] == "Foo"
     assert set(rows[0]) == {"email", "name", "logged_at"} and "p/x.png" not in str(rows)   # 사진 URL 은 어디에도 없다
@@ -46,9 +56,9 @@ def test_login_is_recorded_with_email_and_name_only(env, monkeypatch):
 
 
 def test_recording_failure_never_blocks_login(env, monkeypatch):
-    monkeypatch.setattr(auth, "verify_google_credential", lambda c: {"email": "a@x.com", "name": "A"})
+    _mock_oidc_login(monkeypatch, "a@x.com", "A")
     monkeypatch.setattr(db, "record_login", lambda *a: (_ for _ in ()).throw(RuntimeError("disk full")))
-    assert TestClient(server.app).post("/api/auth/google", json={"credential": "x"}).status_code == 200
+    assert TestClient(server.app).get("/api/auth/callback", params={"code": "c", "state": "state"}, follow_redirects=False).status_code == 302
 
 
 def test_first_login_flag_and_counts(env):

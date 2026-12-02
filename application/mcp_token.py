@@ -1,12 +1,13 @@
 """MCP Gateway 접속 토큰 — Cognito 사용자·그룹·토큰.
 
-신원 확인은 포털의 Google 로그인이 한다(Cognito 와 Google 을 federation 하지 않는다). 포털은 로그인한 사용자를 Cognito 풀에
-만들고(AdminCreateUser, 비밀번호는 아무도 모르는 무작위 값), 서버(포털)가 관리자 인증(AdminInitiateAuth)으로 토큰을 발급한다.
+신원은 Cognito Hosted UI → Entra OIDC federation 로그인이다. 포털은 OAuth refresh_token
+(쿠키)으로 access JWT 를 재발급한다. Federated Username 은 `EntraID_<sub>` 이므로
+그룹 부여/폐기는 email → ListUsers 로 Username 을 찾은 뒤 수행한다.
 
-  - **서버(Gateway)별 승인 = Cognito 그룹** `mcp:<gateway-id>`. 사용 신청이 승인되면 그룹에 넣고, 취소·거절되면 뺀다(+ 리프레시 토큰 폐기).
-  - 토큰은 **그 MCP 의 사용이 승인된 사람에게만** 발급·표시한다. 소유자는 신청 없이 가능하다(관리자도 신청·승인이 필요).
-  - 액세스 토큰은 최대 24시간이다. 오래 쓰는 것은 리프레시 토큰(최대 약 10년)이고, 클라이언트(Claude Code)가 이것으로 새 액세스 토큰을 받는다.
-  - 토큰은 DB 에 저장하지 않는다. 요청할 때 그때그때 발급한다(리프레시 토큰은 Cognito 가 관리하고 폐기할 수 있다).
+  - **Cognito 그룹** `mcp:<gateway-id>`: 토큰 발급 시(또는 승인 필요 runtime 승인 시) 그룹에 넣는다.
+  - 토큰은 Registry 등록된 Gateway 를 쓸 수 있는 사람에게 발급한다(JWT/IAM Gateway 는 usage_free).
+  - 액세스 토큰은 Cognito 수명(최대 24시간). 리프레시는 Hosted UI 로그인 때 받은 refresh_token.
+  - 토큰은 DB 에 저장하지 않는다. 요청할 때 refresh 로 그때그때 발급한다.
 
 Cognito 를 쓸 수 없으면(미설치·권한) 모든 동작은 막히고 이유를 알려준다(fail closed).
 """
@@ -14,12 +15,11 @@ from __future__ import annotations
 
 import os
 import re
-import secrets
 from typing import Any
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from . import auth, catalog, usage
 
@@ -56,27 +56,25 @@ def group_name(gateway_id: str) -> str:
     return f"mcp:{gateway_id}"                          # Cognito 그룹 이름: 이 gateway 의 사용 승인
 
 
-def _random_password() -> str:
-    return secrets.token_urlsafe(24) + "Aa1!"           # 아무도 모르는 값. 로그인은 서버가 AdminInitiateAuth 로만 한다.
-
-
-def ensure_user(email: str) -> str:
-    """로그인한 사용자를 Cognito 에 만든다(이미 있으면 그대로). 반환: Cognito 사용자 이름(sub)."""
+def username_for(email: str) -> str:
+    """email attribute 로 Cognito Username 을 찾는다(Entra federated: EntraID_<sub>)."""
     s, c = _need(), _cognito()
     email = email.lower()
     try:
-        u = c.admin_get_user(UserPoolId=s["pool"], Username=email)
-        return u["Username"]
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "UserNotFoundException":
-            raise _err(e)
-    except BotoCoreError as e:
-        raise _err(e)
-    try:
-        c.admin_create_user(UserPoolId=s["pool"], Username=email, MessageAction="SUPPRESS",
-                            UserAttributes=[{"Name": "email", "Value": email}, {"Name": "email_verified", "Value": "true"}])
-        c.admin_set_user_password(UserPoolId=s["pool"], Username=email, Password=_random_password(), Permanent=True)
-        return c.admin_get_user(UserPoolId=s["pool"], Username=email)["Username"]
+        # 정확 일치 필터. federated 사용자는 Username 이 이메일이 아니다.
+        r = c.list_users(UserPoolId=s["pool"], Filter=f'email = "{email}"', Limit=1)
+        users = r.get("Users") or []
+        if users:
+            return users[0]["Username"]
+        # 레거시 native 사용자(Username=email) 호환
+        try:
+            return c.admin_get_user(UserPoolId=s["pool"], Username=email)["Username"]
+        except ClientError as e:
+            if e.response["Error"]["Code"] != "UserNotFoundException":
+                raise
+        raise HTTPException(409, "Cognito 사용자가 없습니다. 포털에 다시 로그인한 뒤 시도하세요")
+    except HTTPException:
+        raise
     except (ClientError, BotoCoreError) as e:
         raise _err(e)
 
@@ -92,60 +90,78 @@ def ensure_group(gateway_id: str) -> str:
 
 
 def grant(email: str, gateway_id: str) -> None:
-    """사용 승인: 사용자를 만들고 이 gateway 의 그룹에 넣는다."""
-    ensure_user(email)
+    """사용 승인: 이 gateway 의 그룹에 넣는다(사용자는 Entra 로그인으로 이미 존재)."""
+    uname = username_for(email)
     g = ensure_group(gateway_id)
     s = settings()
     try:
-        _cognito().admin_add_user_to_group(UserPoolId=s["pool"], Username=email.lower(), GroupName=g)
+        _cognito().admin_add_user_to_group(UserPoolId=s["pool"], Username=uname, GroupName=g)
     except (ClientError, BotoCoreError) as e:
         raise _err(e)
 
 
 def revoke(email: str, gateway_id: str) -> None:
-    """사용 취소: 그룹에서 빼고, 이미 발급된 리프레시 토큰을 모두 폐기한다(액세스 토큰은 만료까지 남지만 인터셉터가 그룹을 확인한다)."""
-    s, c = settings(), None
+    """사용 취소: 그룹에서 빼고, 이미 발급된 리프레시 토큰을 모두 폐기한다."""
+    s = settings()
     if not s["pool"]:
         return
     c = _cognito()
     try:
-        c.admin_remove_user_from_group(UserPoolId=s["pool"], Username=email.lower(), GroupName=group_name(gateway_id))
+        uname = username_for(email)
+    except HTTPException:
+        return
+    try:
+        c.admin_remove_user_from_group(UserPoolId=s["pool"], Username=uname, GroupName=group_name(gateway_id))
     except ClientError as e:
         if e.response["Error"]["Code"] not in ("UserNotFoundException", "ResourceNotFoundException"):
             raise _err(e)
     try:
-        c.admin_user_global_sign_out(UserPoolId=s["pool"], Username=email.lower())
+        c.admin_user_global_sign_out(UserPoolId=s["pool"], Username=uname)
     except ClientError as e:
         if e.response["Error"]["Code"] != "UserNotFoundException":
             raise _err(e)
 
 
-def issue(email: str) -> dict[str, Any]:
-    """토큰 발급. 액세스 토큰(Gateway 호출용) + 리프레시 토큰(갱신용). 호출 전에 사용 승인을 확인해야 한다."""
+def refresh_from_request(request: Request) -> str:
+    try:
+        return auth.read_refresh_cookie(request.cookies.get(auth.RT_COOKIE_NAME))
+    except auth.AuthError:
+        raise HTTPException(401, "MCP 토큰을 발급하려면 다시 로그인하세요")
+
+
+def issue(refresh_token: str) -> dict[str, Any]:
+    """refresh_token 으로 access JWT 발급. Gateway 호출용."""
     s, c = _need(), _cognito()
-    ensure_user(email)
-    pw = _random_password()
-    try:                                                # 비밀번호를 새로 정해 한 번 로그인에만 쓴다(저장하지 않는다)
-        c.admin_set_user_password(UserPoolId=s["pool"], Username=email.lower(), Password=pw, Permanent=True)
-        r = c.admin_initiate_auth(UserPoolId=s["pool"], ClientId=s["client"], AuthFlow="ADMIN_USER_PASSWORD_AUTH",
-                                  AuthParameters={"USERNAME": email.lower(), "PASSWORD": pw})["AuthenticationResult"]
+    try:
+        r = c.initiate_auth(
+            ClientId=s["client"], AuthFlow="REFRESH_TOKEN_AUTH",
+            AuthParameters={"REFRESH_TOKEN": refresh_token},
+        )["AuthenticationResult"]
     except (ClientError, BotoCoreError) as e:
         raise _err(e)
-    return {"access_token": r["AccessToken"], "refresh_token": r["RefreshToken"], "expires_in": r["ExpiresIn"],
-            "token_type": "Bearer", "client_id": s["client"], "region": s["region"]}
+    out = {"access_token": r["AccessToken"], "expires_in": r["ExpiresIn"],
+           "token_type": "Bearer", "client_id": s["client"], "region": s["region"]}
+    # Cognito 는 refresh 회전 시에만 새 refresh_token 을 줄 수 있다
+    if r.get("RefreshToken"):
+        out["refresh_token"] = r["RefreshToken"]
+    else:
+        out["refresh_token"] = refresh_token
+    return out
 
 
 @router.get("/mcp/{item_id}/token")
-def get_token(item_id: int, user: auth.User = Depends(auth.current_user)):
-    """이 MCP(Gateway)의 접속 토큰. 사용이 승인된 사람(또는 소유자)에게만 준다."""
+def get_token(item_id: int, request: Request, user: auth.User = Depends(auth.current_user)):
+    """이 MCP(Gateway)의 접속 토큰. Registry 등록된 Gateway 를 쓸 수 있는 사람에게 준다(JWT/IAM 은 usage_free)."""
     it = usage._item(item_id, user)                      # 보이지 않는 항목은 404
     if it["kind"] != "mcp":
         raise HTTPException(404, "not found")
     gid = (it["data"] or {}).get("gateway_id")
     if (it["data"] or {}).get("kind") != "gateway" or not gid:
         raise HTTPException(409, "접속 토큰은 AgentCore Gateway 에만 발급합니다")
-    usage.require_use(it, user)                          # 승인 전이면 403
-    out = issue(user.email)
-    grant(user.email, gid)                               # 소유자도 같은 그룹 규칙으로 호출되게 한다
+    usage.require_use(it, user)                          # Gateway 는 usage_free, 그 외는 승인 전이면 403
+    _need()                                              # Cognito 미설정이면 503 (refresh 쿠키보다 먼저)
+    rt = refresh_from_request(request)
+    out = issue(rt)
+    grant(user.email, gid)                               # Cognito 그룹을 맞춘다(인터셉터 인가는 approved_users)
     out["group"] = group_name(gid)
     return out

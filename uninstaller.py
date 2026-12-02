@@ -5,7 +5,8 @@
 
   지우는 것  CloudFront, ECS(서비스·클러스터·태스크 정의·로그), ALB·타깃 그룹, ECR, VPC·서브넷·보안 그룹,
              Secrets Manager 시크릿, 승인 알림(EventBridge 규칙 + Lambda), Gateway·interceptor Lambda,
-             MCP 테스트 harness `ai_portal`, IAM 역할, 사용자 정의 도메인의 DNS 레코드·인증서,
+             MCP 테스트 harness `ai_portal`, HR Advisor MCP(`runtime/hr-advisor/uninstaller.py`)·Aurora,
+             IAM 역할, 사용자 정의 도메인의 DNS 레코드·인증서,
              DynamoDB 테이블 `ai-portal`(등록 항목·사용 승인·로그인 기록), AgentCore Registry `ai-portal`(record 전부)
              + SSM 파라미터(관리자·reviewer·정책), Cognito 사용자 풀 `ai-portal-users`,
              포털의 '에이전트 생성'으로 만든 harness(Project=ai-portal 태그)
@@ -23,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import logging
 import sys
@@ -89,6 +91,13 @@ lam = session.client("lambda")
 ssm = session.client("ssm")
 agentcore = session.client("bedrock-agentcore-control")
 agent_registry = session.client("agent-registry-control")   # Registry (installer.py 와 같은 네임스페이스)
+rds = session.client("rds")
+
+HR_MCP_DIR = ROOT / "runtime" / "hr-advisor"
+HR_DB_CLUSTER_ID = f"{project_name}-hr"
+HR_DB_INSTANCE_ID = f"{project_name}-hr-instance"
+HR_DB_SUBNET_GROUP = f"{project_name}-hr-subnet"
+HR_DB_SG_NAME = f"hr-aurora-for-{project_name}"
 
 DRY = False
 
@@ -380,6 +389,119 @@ def delete_test_harness() -> None:
             attempt(f"harness {api_name}", lambda h=h: agentcore.delete_harness(harnessId=h["harnessId"]))
 
 
+def delete_hr_advisor() -> None:
+    """HR Advisor MCP Runtime/ECR/IAM → Aurora 클러스터·네트워크."""
+    logger.info("[7c] HR Advisor MCP + Aurora")
+
+    def run_mcp_uninstaller() -> None:
+        path = HR_MCP_DIR / "uninstaller.py"
+        if not path.is_file():
+            logger.info("  hr-advisor/uninstaller.py 없음 — 건너뜀")
+            return
+        if DRY:
+            logger.info("  [dry-run] runtime/hr-advisor/uninstaller.py --yes")
+            return
+        spec = importlib.util.spec_from_file_location("hr_advisor_uninstaller", path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Failed to load {path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # uninstaller.main() 은 argparse 로 sys.argv 를 읽는다
+        old_argv = sys.argv
+        try:
+            sys.argv = [str(path), "--yes"]
+            rc = mod.main()
+        finally:
+            sys.argv = old_argv
+        if rc not in (0, None):
+            raise RuntimeError(f"hr-advisor/uninstaller.py exit code {rc}")
+
+    attempt("HR Advisor MCP (runtime/hr-advisor/uninstaller.py)", run_mcp_uninstaller)
+
+    def delete_instance() -> None:
+        try:
+            rds.describe_db_instances(DBInstanceIdentifier=HR_DB_INSTANCE_ID)
+        except ClientError as e:
+            if _gone(e) or _code(e) in ("DBInstanceNotFound", "DBInstanceNotFoundFault"):
+                return
+            raise
+        if DRY:
+            return
+        rds.delete_db_instance(
+            DBInstanceIdentifier=HR_DB_INSTANCE_ID,
+            SkipFinalSnapshot=True,
+            DeleteAutomatedBackups=True,
+        )
+        waiter = rds.get_waiter("db_instance_deleted")
+        try:
+            waiter.wait(
+                DBInstanceIdentifier=HR_DB_INSTANCE_ID,
+                WaiterConfig={"Delay": 20, "MaxAttempts": 60},
+            )
+        except WaiterError:
+            logger.warning("  Aurora instance 삭제 대기 타임아웃 — 계속 진행")
+
+    def delete_cluster() -> None:
+        try:
+            rds.describe_db_clusters(DBClusterIdentifier=HR_DB_CLUSTER_ID)
+        except ClientError as e:
+            if _gone(e) or _code(e) == "DBClusterNotFoundFault":
+                return
+            raise
+        if DRY:
+            return
+        rds.delete_db_cluster(
+            DBClusterIdentifier=HR_DB_CLUSTER_ID,
+            SkipFinalSnapshot=True,
+        )
+        waiter = rds.get_waiter("db_cluster_deleted")
+        try:
+            waiter.wait(
+                DBClusterIdentifier=HR_DB_CLUSTER_ID,
+                WaiterConfig={"Delay": 20, "MaxAttempts": 60},
+            )
+        except WaiterError:
+            logger.warning("  Aurora cluster 삭제 대기 타임아웃 — 계속 진행")
+
+    attempt(f"Aurora instance {HR_DB_INSTANCE_ID}", delete_instance)
+    attempt(f"Aurora cluster {HR_DB_CLUSTER_ID}", delete_cluster)
+    attempt(
+        f"DB subnet group {HR_DB_SUBNET_GROUP}",
+        lambda: rds.delete_db_subnet_group(DBSubnetGroupName=HR_DB_SUBNET_GROUP),
+    )
+
+    def delete_sg() -> None:
+        cfg: Dict[str, Any] = {}
+        if CONFIG_PATH.exists():
+            try:
+                cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                cfg = {}
+        sg_id = cfg.get("hr_aurora_sg_id")
+        if not sg_id:
+            vpc_id = cfg.get("vpc_id") or cfg.get("hr_aurora_vpc_id")
+            filters = [{"Name": "group-name", "Values": [HR_DB_SG_NAME]}]
+            if vpc_id:
+                filters.append({"Name": "vpc-id", "Values": [vpc_id]})
+            groups = ec2.describe_security_groups(Filters=filters).get("SecurityGroups") or []
+            if not groups:
+                return
+            sg_id = groups[0]["GroupId"]
+        if DRY:
+            return
+        ec2.delete_security_group(GroupId=sg_id)
+
+    attempt(f"Security group {HR_DB_SG_NAME}", delete_sg)
+
+    hr_cfg = HR_MCP_DIR / "config.json"
+    if hr_cfg.exists() and not DRY:
+        try:
+            hr_cfg.unlink()
+            logger.info("  ✓ 삭제: %s", hr_cfg)
+        except OSError as e:
+            logger.warning("  hr-advisor config 삭제 실패: %s", e)
+
+
 def delete_user_agents() -> None:
     """포털의 '에이전트 생성'으로 만든 harness. create_harness 가 Project=ai-portal 태그를 붙인다."""
     logger.info("[7b] 포털에서 만든 에이전트(harness)")
@@ -561,6 +683,7 @@ def main() -> None:
     delete_notifications()
     delete_gateways()
     delete_test_harness()
+    delete_hr_advisor()
     if not args.keep_agents:
         delete_user_agents()
     if not args.keep_registry:

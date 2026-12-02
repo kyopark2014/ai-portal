@@ -1,40 +1,14 @@
-import { useEffect, useRef } from "react";
-
-interface Gsi {
-  accounts: { id: {
-    initialize(o: { client_id: string; callback: (r: { credential?: string }) => void }): void;
-    renderButton(el: HTMLElement, o: Record<string, unknown>): void;
-    disableAutoSelect(): void;
-  } };
-}
-declare global { interface Window { google?: Gsi } }
-
-const SRC = "https://accounts.google.com/gsi/client";
-
-function loadGsi(): Promise<Gsi> {
-  return new Promise((resolve, reject) => {
-    if (window.google) return resolve(window.google);
-    let s = document.querySelector<HTMLScriptElement>(`script[src="${SRC}"]`);
-    if (!s) { s = document.createElement("script"); s.src = SRC; s.async = true; document.head.appendChild(s); }
-    s.addEventListener("load", () => window.google ? resolve(window.google) : reject(new Error("gsi")));
-    s.addEventListener("error", () => reject(new Error("gsi load failed")));
-  });
-}
-
-export function disableAutoSelect() { window.google?.accounts.id.disableAutoSelect(); }
-
-export default function GoogleButton({ clientId, onCredential, onError }: {
-  clientId: string; onCredential: (c: string) => void; onError: (m: string) => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    let alive = true;
-    loadGsi().then((g) => {
-      if (!alive || !ref.current) return;
-      g.accounts.id.initialize({ client_id: clientId, callback: (r) => r.credential && onCredential(r.credential) });
-      g.accounts.id.renderButton(ref.current, { theme: "outline", size: "large", text: "signin_with", locale: "ko", width: 260 });
-    }).catch(() => onError("Google 로그인 스크립트를 불러오지 못했습니다."));
-    return () => { alive = false; };
-  }, [clientId]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <div ref={ref} className="g-btn" aria-label="Google 로그인" />;
+/** Cognito Hosted UI → Entra ID 로그인. 예전 Google GIS 버튼과 비슷한 크기·위치로 둔다. */
+export default function LoginButton({ loginPath = "/api/auth/login" }: { loginPath?: string }) {
+  return (
+    <a className="ms-btn" href={loginPath} aria-label="Microsoft 계정으로 로그인">
+      <svg className="ms-btn-logo" width="20" height="20" viewBox="0 0 21 21" aria-hidden="true">
+        <rect x="1" y="1" width="9" height="9" fill="#f25022" />
+        <rect x="11" y="1" width="9" height="9" fill="#7fba00" />
+        <rect x="1" y="11" width="9" height="9" fill="#00a4ef" />
+        <rect x="11" y="11" width="9" height="9" fill="#ffb900" />
+      </svg>
+      <span>Microsoft로 로그인</span>
+    </a>
+  );
 }

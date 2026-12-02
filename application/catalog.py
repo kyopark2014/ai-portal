@@ -226,9 +226,10 @@ def _missing(e: Exception) -> bool:
 
 @router.delete("/catalog/{kind}/{item_id}")
 def delete_item(kind: Kind, item_id: int, user: auth.User = Depends(auth.current_user)):
-    """Registry record → Prompt Management → 포털 DB 순으로 지운다.
+    """Registry record → (Gateway/harness/prompt) AWS 리소스 → 포털 DB 순으로 지운다.
 
     앞 단계가 실패하면 중단한다(포털 항목을 남겨 재시도할 수 있게). 이미 없는 리소스는 건너뛴다.
+    MCP Gateway 항목은 AgentCore Gateway·target 도 함께 삭제한다.
     """
     it = _own(item_id, kind, user)
     done: list[str] = []
@@ -257,6 +258,24 @@ def delete_item(kind: Kind, item_id: int, user: auth.User = Depends(auth.current
                     db.update_item(item_id, registry_record_id=None, registry_status=None)
                 if isinstance(e, ClientError) and e.response["Error"]["Code"] == "ConflictException":
                     raise HTTPException(409, "에이전트가 생성 중이라 아직 삭제할 수 없습니다. 잠시 후 다시 시도하세요.")
+                raise aws_err(e)
+    # AgentCore Gateway(MCP) 는 포털에서 지우면 AWS Gateway·target 도 함께 지운다.
+    # 남겨 두면 다음 동기화가 다시 목록에 올린다(document-ai 사례).
+    d = it.get("data") or {}
+    if kind == "mcp" and d.get("kind") == "gateway" and d.get("gateway_id"):
+        try:
+            aws.delete_gateway(d["gateway_id"], d.get("region"))
+            done.append("gateway")
+        except RuntimeError as e:
+            if "registry_record" in done:
+                db.update_item(item_id, registry_record_id=None, registry_status=None)
+            raise HTTPException(504, str(e))
+        except (ClientError, BotoCoreError) as e:
+            if not _missing(e):
+                if "registry_record" in done:
+                    db.update_item(item_id, registry_record_id=None, registry_status=None)
+                if isinstance(e, ClientError) and e.response["Error"]["Code"] == "ConflictException":
+                    raise HTTPException(409, "Gateway 가 처리 중이라 아직 삭제할 수 없습니다. 잠시 후 다시 시도하세요.")
                 raise aws_err(e)
     if kind == "prompt" and it["data"].get("prompt_id") and it["source"] == "portal":
         try:
@@ -352,11 +371,26 @@ def refresh_prompt(item_id: int, user: auth.User = Depends(auth.current_user)):
 
 
 # ── MCP ──
+@router.get("/catalog/mcp/{item_id}/targets")
+def list_mcp_gateway_targets(item_id: int, user: auth.User = Depends(auth.current_user)):
+    """Gateway MCP 의 AgentCore target 목록. 삭제 확인창에 보여 주기 위해 쓴다."""
+    it = _own(item_id, "mcp", user)
+    d = it.get("data") or {}
+    if d.get("kind") != "gateway" or not d.get("gateway_id"):
+        raise HTTPException(422, "Gateway MCP 가 아닙니다")
+    try:
+        targets = aws.list_gateway_targets(d["gateway_id"], d.get("region"))
+    except (ClientError, BotoCoreError) as e:
+        raise aws_err(e)
+    return {"gateway_id": d["gateway_id"], "region": d.get("region") or "", "targets": targets}
+
+
 @router.post("/mcp")
 def create_mcp(body: McpIn, user: auth.User = Depends(auth.current_user)):
     _check_url(body.endpoint, "endpoint")
     _ensure_name_free(body.name)
-    data = {"endpoint": body.endpoint, "headers": [h.model_dump() for h in body.headers],
+    # kind=custom: endpoint 직접 등록. gateway/runtime 은 AWS 동기화로만 들어온다.
+    data = {"kind": "custom", "endpoint": body.endpoint, "headers": [h.model_dump() for h in body.headers],
             "approval": "not_required_yet"}  # 승인 흐름은 추후 구현
     iid = db.insert_item("mcp", body.name, body.description, user.email, data)
     return _created(iid, user)
@@ -399,15 +433,73 @@ def test_mcp(item_id: int, user: auth.User = Depends(auth.current_user)):
 _GW_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,47}$")
 
 
-def _jwt_gateways() -> list[dict]:
-    """Registry(카탈로그)에 동기화된 CUSTOM_JWT AgentCore Gateway 목록."""
+def _gateways(*, jwt_only: bool = False) -> list[dict]:
+    """카탈로그의 AgentCore Gateway 목록."""
     out = []
     for it in db.list_items("mcp"):
         d = it.get("data") or {}
-        if d.get("kind") == "gateway" and d.get("authorizer") == "CUSTOM_JWT":
-            out.append(it)
+        if d.get("kind") != "gateway":
+            continue
+        if jwt_only and d.get("authorizer") != "CUSTOM_JWT":
+            continue
+        out.append(it)
     out.sort(key=lambda x: (x.get("name") or "").lower())
     return out
+
+
+def _jwt_gateways() -> list[dict]:
+    """CUSTOM_JWT AgentCore Gateway 목록."""
+    return _gateways(jwt_only=True)
+
+
+def _bind_runtime_to_gateway(item_id: int, gateway_item_id: int, user: auth.User) -> dict:
+    """runtime MCP 를 Gateway target 으로 붙이고 연결 정보를 data 에 저장한다(IAM·JWT Gateway 모두).
+
+    JWT Gateway 이면 승인 프로세스(approval_required)도 켠다 — 사용 신청이 승인된 사용자만 인터셉터가 허용.
+    """
+    it = db.get_item(item_id)
+    if not it or it["kind"] != "mcp":
+        raise HTTPException(404, "not found")
+    d = dict(it.get("data") or {})
+    if d.get("kind") != "runtime":
+        raise HTTPException(422, "AgentCore Runtime(MCP) 만 Gateway target 으로 붙일 수 있습니다")
+    gw = visible_item(gateway_item_id, user, "mcp")
+    gd = gw.get("data") or {}
+    if gd.get("kind") != "gateway" or gd.get("authorizer") not in ("CUSTOM_JWT", "AWS_IAM"):
+        raise HTTPException(422, "AgentCore Gateway(IAM 또는 JWT) 만 선택할 수 있습니다")
+    endpoint = d.get("endpoint") or ""
+    if not endpoint:
+        raise HTTPException(422, "runtime MCP endpoint 가 없어 Gateway target 을 만들 수 없습니다")
+    prev_gid = d.get("approval_gateway_id") or ""
+    if prev_gid and prev_gid != gd["gateway_id"]:
+        try:
+            aws.remove_runtime_gateway_target(prev_gid, it["name"], d.get("approval_target_id"))
+        except RuntimeError as e:
+            raise HTTPException(400, str(e))
+        except (ClientError, BotoCoreError) as e:
+            raise aws_err(e)
+    try:
+        tid = aws.ensure_runtime_gateway_target(gd["gateway_id"], it["name"], endpoint)
+    except RuntimeError as e:
+        raise HTTPException(400, str(e))
+    except (ClientError, BotoCoreError) as e:
+        raise aws_err(e)
+    d.update({
+        "approval_required": True,
+        "approval_gateway_id": gd["gateway_id"],
+        "approval_gateway_item_id": gw["id"],
+        "approval_gateway_name": gw["name"],
+        "approval_gateway_endpoint": gd.get("endpoint", ""),
+        "approval_gateway_authorizer": gd.get("authorizer", ""),
+        "approval_target_id": tid,
+    })
+    db.update_item(item_id, data=d)
+    from . import usage
+    usage.sync_approved_users(db.get_item(item_id))
+    if prev_gid and prev_gid != gd["gateway_id"]:
+        usage.sync_approved_users({"id": item_id, "kind": "mcp",
+                                   "data": {"kind": "runtime", "approval_required": True, "approval_gateway_id": prev_gid}})
+    return db.get_item(item_id)
 
 
 class ApprovalConfigIn(BaseModel):
@@ -415,10 +507,24 @@ class ApprovalConfigIn(BaseModel):
     gateway_item_id: Optional[int] = None
 
 
+class RegisterIn(BaseModel):
+    gateway_item_id: Optional[int] = None   # Runtime MCP 등록 시 필수 — Gateway target 으로 붙인다
+
+
+@router.get("/gateways")
+def list_gateways(user: auth.User = Depends(auth.current_user)):
+    """Runtime 등록·연결에 쓸 수 있는 AgentCore Gateway 목록(IAM·JWT)."""
+    viewer = (user.email, user.role == "admin")
+    items = [it for it in db.list_items("mcp", "", viewer) if (it.get("data") or {}).get("kind") == "gateway"]
+    items.sort(key=lambda x: (x.get("name") or "").lower())
+    return {"items": [_view(it, user) for it in items]}
+
+
 @router.get("/gateways/jwt")
 def list_jwt_gateways(user: auth.User = Depends(auth.current_user)):
     """승인 프로세스에 쓸 수 있는 JWT(CUSTOM_JWT) Gateway 목록."""
-    return {"items": [_view(it, user) for it in _jwt_gateways()]}
+    return {"items": [_view(it, user) for it in _jwt_gateways()
+                      if db.is_visible(it, user.email, user.role == "admin")]}
 
 
 class GatewayCreateIn(BaseModel):
@@ -473,7 +579,7 @@ def set_runtime_approval_config(item_id: int, body: ApprovalConfigIn, user: auth
             except (ClientError, BotoCoreError) as e:
                 raise aws_err(e)
         for k in ("approval_gateway_id", "approval_gateway_item_id", "approval_gateway_name",
-                  "approval_gateway_endpoint", "approval_target_id"):
+                  "approval_gateway_endpoint", "approval_gateway_authorizer", "approval_target_id"):
             d.pop(k, None)
         d["approval_required"] = False
         db.update_item(item_id, data=d)
@@ -487,43 +593,7 @@ def set_runtime_approval_config(item_id: int, body: ApprovalConfigIn, user: auth
     if body.gateway_item_id is None:
         db.update_item(item_id, data=d)
         return _view(db.get_item(item_id), user)
-
-    gw = visible_item(body.gateway_item_id, user, "mcp")
-    gd = gw.get("data") or {}
-    if gd.get("kind") != "gateway" or gd.get("authorizer") != "CUSTOM_JWT":
-        raise HTTPException(422, "승인 프로세스에는 JWT(CUSTOM_JWT) AgentCore Gateway 만 사용할 수 있습니다")
-    endpoint = d.get("endpoint") or ""
-    if not endpoint:
-        raise HTTPException(422, "runtime MCP endpoint 가 없어 Gateway target 을 만들 수 없습니다")
-    # 다른 Gateway 에 붙어 있던 target 은 먼저 제거한다
-    prev_gid = d.get("approval_gateway_id") or ""
-    if prev_gid and prev_gid != gd["gateway_id"]:
-        try:
-            aws.remove_runtime_gateway_target(prev_gid, it["name"], d.get("approval_target_id"))
-        except RuntimeError as e:
-            raise HTTPException(400, str(e))
-        except (ClientError, BotoCoreError) as e:
-            raise aws_err(e)
-    try:
-        tid = aws.ensure_runtime_gateway_target(gd["gateway_id"], it["name"], endpoint)
-    except RuntimeError as e:
-        raise HTTPException(400, str(e))
-    except (ClientError, BotoCoreError) as e:
-        raise aws_err(e)
-    d.update({
-        "approval_gateway_id": gd["gateway_id"],
-        "approval_gateway_item_id": gw["id"],
-        "approval_gateway_name": gw["name"],
-        "approval_gateway_endpoint": gd.get("endpoint", ""),
-        "approval_target_id": tid,
-    })
-    db.update_item(item_id, data=d)
-    from . import usage
-    usage.sync_approved_users(db.get_item(item_id))
-    if prev_gid and prev_gid != gd["gateway_id"]:
-        usage.sync_approved_users({"id": item_id, "kind": "mcp",
-                                   "data": {"kind": "runtime", "approval_required": True, "approval_gateway_id": prev_gid}})
-    return _view(db.get_item(item_id), user)
+    return _view(_bind_runtime_to_gateway(item_id, body.gateway_item_id, user), user)
 
 
 # ── Skill ──
@@ -1104,8 +1174,15 @@ def _created(item_id: int, user: auth.User) -> dict:
 
 
 @router.post("/catalog/{kind}/{item_id}/register")
-def register_item(kind: Kind, item_id: int, user: auth.User = Depends(auth.current_user)):
-    _own(item_id, kind, user)
+def register_item(kind: Kind, item_id: int, body: RegisterIn | None = None,
+                  user: auth.User = Depends(auth.current_user)):
+    """Registry 에 등록. Runtime MCP 는 gateway_item_id 로 Gateway 를 고르면 target 으로 붙인 뒤 등록한다."""
+    req = body or RegisterIn()
+    it = _own(item_id, kind, user)
+    if kind == "mcp" and (it.get("data") or {}).get("kind") == "runtime":
+        if not req.gateway_item_id:
+            raise HTTPException(422, "Runtime MCP 를 등록하려면 Gateway 를 선택하세요")
+        _bind_runtime_to_gateway(item_id, req.gateway_item_id, user)
     _register_core(item_id)
     return _out(db.get_item(item_id), user)
 
@@ -1148,14 +1225,18 @@ def submit_registry(kind: Kind, item_id: int, user: auth.User = Depends(auth.cur
     return {**_out(db.get_item(item_id), user), "auto_reviewed": reviewed}
 
 
+# DRAFT·승인대기·등록(APPROVED) 은 record 를 지워 되돌릴 수 있다. REJECTED/DEPRECATED 는 별도 처리.
+_CANCELABLE_REGISTRY = frozenset({"DRAFT", "PENDING_APPROVAL", "APPROVED", "CREATING"})
+
+
 @router.post("/catalog/{kind}/{item_id}/registry/cancel")
 def cancel_approval(kind: Kind, item_id: int, user: auth.User = Depends(auth.current_user)):
-    """승인 요청 취소.
+    """등록/승인 요청 취소.
 
-    AWS 는 PENDING_APPROVAL → DRAFT 로의 되돌림을 지원하지 않는다(UpdateRegistryRecordStatus 가
-    'Invalid target status: DRAFT' 로 거부). REJECTED 로 바꾸면 재제출이 영구히 막힌다.
-    그래서 record 를 삭제하고 포털 항목의 연결을 비워, 다시 등록 → 승인 요청할 수 있게 한다.
-    prompt 는 본문이 Prompt Management 에 그대로 남는다(불변 버전은 유지).
+    AWS 는 PENDING_APPROVAL → DRAFT 되돌림을 지원하지 않는다. REJECTED 로 바꾸면 재제출이 막힌다.
+    그래서 record 를 삭제하고 포털 연결을 비워, 다시 등록 → 승인 요청할 수 있게 한다.
+    APPROVED(등록) 취소도 같다 — 일반 사용자에게 다시 숨겨지고, 사용 신청 기록도 지운다.
+    prompt 본문은 Prompt Management 에 그대로 남는다.
     """
     it = _own(item_id, kind, user)
     if not it["registry_record_id"]:
@@ -1168,9 +1249,9 @@ def cancel_approval(kind: Kind, item_id: int, user: auth.User = Depends(auth.cur
         if not _missing(e):
             raise aws_err(e)
         cur = None
-    if cur is not None and cur != "PENDING_APPROVAL":
+    if cur is not None and cur not in _CANCELABLE_REGISTRY:
         db.update_item(item_id, registry_status=cur)
-        raise HTTPException(409, f"승인 대기 상태가 아니라 취소할 수 없습니다 (현재: {cur}). 이미 처리되었을 수 있습니다")
+        raise HTTPException(409, f"이 상태에서는 등록을 취소할 수 없습니다 (현재: {cur})")
     if cur is not None:
         try:
             aws.registry_client().delete_registry_record(
@@ -1178,6 +1259,17 @@ def cancel_approval(kind: Kind, item_id: int, user: auth.User = Depends(auth.cur
         except (ClientError, BotoCoreError) as e:
             if not _missing(e):
                 raise aws_err(e)
+    # 등록이 사라지면 사용 신청·Cognito 그룹도 함께 정리(다시 등록 후 새로 신청).
+    if kind in ("mcp", "agent"):
+        from . import usage
+        approved = [r for r in db.list_usage_requests(item_id=item_id) if r["status"] == "APPROVED"]
+        for r in approved:
+            usage.sync_group(it, r["email"], False)
+        db.delete_usage_requests(item_id)
+        d = dict(it.get("data") or {})
+        if "approved_users" in d:
+            d["approved_users"] = []
+            db.update_item(item_id, data=d)
     _forget_assignment(it["registry_record_id"])
     db.update_item(item_id, registry_id=None, registry_record_id=None, registry_status=None)
     return _out(db.get_item(item_id), user)

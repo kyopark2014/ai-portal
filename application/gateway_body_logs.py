@@ -2,7 +2,8 @@
 
 저장: gateway-proxy BodyLogger → Firehose →
   s3://llm-gateway-<env>-gateway-body-logs-<account>/provider=…/client=…/dt=YYYY-MM-DD/*.gz
-조회: Glue 테이블(비파티션) + `"$path" LIKE '%/dt=…/%'` 로 날짜 축소. 본문 전문은 S3 detail.
+조회: Glue 테이블(비파티션) + `"$path" LIKE '%/dt=…/%'` 로 날짜 축소.
+목록/다운로드는 Athena+Cognito 이메일만(S3 본문 미조회). 본문·prompt 는 행 클릭 시 S3 detail.
 사용자: Gateway Cognito(ListUsers/AdminGetUser)로 sso_subject ↔ email 조인(포털이 권한·수행).
 """
 from __future__ import annotations
@@ -416,7 +417,11 @@ def fetch_rows(qid: str, limit: int) -> list[dict]:
     except (ClientError, BotoCoreError) as e:
         raise _err(e) from e
     rows = enrich_emails(rows[:limit])
-    return enrich_prompt_previews(rows)
+    # 목록/다운로드는 S3 본문 gzip 을 읽지 않는다(cross-region 다건 GetObject → CF 60s 504).
+    # prompt_preview 는 행 클릭 시 /detail 에서만 채운다.
+    for r in rows:
+        r.setdefault("prompt_preview", None)
+    return rows
 
 
 @router.get("/query/{qid}/results")
@@ -484,63 +489,6 @@ def _prompt_preview(req: Any, limit: int = PROMPT_PREVIEW_MAX) -> str | None:
                 texts.append(str(part.get("text", ""))[:100])
         return (" | ".join(texts)[:limit] if texts else f"parts={len(c)}")
     return None
-
-
-def _s3_key_from_path(path: str, bucket: str) -> str | None:
-    key = (path or "").strip()
-    if not key:
-        return None
-    if key.startswith("s3://"):
-        parts = key[5:].split("/", 1)
-        if len(parts) != 2 or parts[0] != bucket:
-            return None
-        return parts[1]
-    return key if not key.startswith("..") else None
-
-
-def enrich_prompt_previews(rows: list[dict]) -> list[dict]:
-    """목록용 prompt_preview. 같은 s3_path gzip 은 한 번만 읽어 request_id 맵을 만든다."""
-    bucket = body_log_bucket()
-    if not bucket or not rows:
-        for r in rows:
-            r.setdefault("prompt_preview", None)
-        return rows
-
-    wanted = {r.get("request_id") for r in rows if r.get("request_id")}
-    by_key: dict[str, set[str]] = {}
-    for r in rows:
-        key = _s3_key_from_path(r.get("s3_path") or "", bucket)
-        rid = r.get("request_id")
-        if key and rid:
-            by_key.setdefault(key, set()).add(rid)
-
-    previews: dict[str, str | None] = {}
-    for key, ids in by_key.items():
-        try:
-            raw = _s3().get_object(Bucket=bucket, Key=key)["Body"].read()
-            try:
-                text = gzip.decompress(raw).decode("utf-8", errors="replace")
-            except OSError:
-                text = raw.decode("utf-8", errors="replace")
-        except (ClientError, BotoCoreError) as e:
-            log.warning("prompt_preview s3 read failed key=%s err=%s", key, e)
-            continue
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            rid = rec.get("request_id")
-            if rid in ids or rid in wanted:
-                previews[rid] = _prompt_preview(rec.get("request_body"))
-
-    for r in rows:
-        r["prompt_preview"] = previews.get(r.get("request_id"))
-    return rows
-
 
 
 def _record_from_key(bucket: str, key: str, request_id: str) -> dict | None:

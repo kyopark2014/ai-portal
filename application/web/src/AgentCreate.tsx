@@ -2,11 +2,15 @@ import { useEffect, useMemo, useState } from "react";
 import * as api from "./api";
 import { DetailModal } from "./Modals";
 
-/** "에이전트 생성" 탭: 이름 → 모델·프롬프트 → MCP → Skill → 인증 → 생성 (AgentCore harness). */
+/** "에이전트 생성" 탭: 이름 → 모델·프롬프트 → Gateway → MCP → Skill → 인증 → 생성. */
 const NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
-const STEPS = ["이름", "모델·프롬프트", "MCP", "Skill", "인증"] as const;
+const STEPS = ["이름", "모델·프롬프트", "Gateway", "MCP", "Skill", "인증"] as const;
 
-/** Gateway JWT → Gateway IAM → MCP JWT → MCP IAM */
+function isGateway(i: api.Item): boolean {
+  return i.data?.kind === "gateway";
+}
+
+/** Gateway: JWT → IAM. MCP: JWT → IAM. 이름은 알파벳순. */
 function mcpSortKey(i: api.Item): [number, string] {
   const d = i.data || {};
   const jwt = d.kind === "gateway" ? d.authorizer === "CUSTOM_JWT" : d.auth === "JWT";
@@ -35,7 +39,7 @@ function McpPick({ items, sel, toggle, empty }: {
               <span>
                 <b>{i.name}</b>{" "}
                 <span className="hint">
-                  {d.kind === "gateway" ? `Gateway · ${d.authorizer || ""}` : d.kind === "runtime" ? `runtime · ${d.auth || "IAM"}` : "MCP"}
+                  {d.kind === "gateway" ? `Gateway · ${d.authorizer || ""}` : d.kind === "runtime" ? `Runtime · ${d.auth || "IAM"}` : "Custom"}
                 </span>
                 {targets.length > 0 && (
                   <span className="mcp-targets">
@@ -91,6 +95,7 @@ export default function AgentCreate({ user }: { user: api.User }) {
   const [prompts, setPrompts] = useState<api.Item[]>([]);
   const [mcps, setMcps] = useState<api.Item[]>([]);
   const [skills, setSkills] = useState<api.Item[]>([]);
+  const [gwSel, setGwSel] = useState<number[]>([]);
   const [mcpSel, setMcpSel] = useState<number[]>([]);
   const [skillSel, setSkillSel] = useState<number[]>([]);
   const [authKind, setAuthKind] = useState<"IAM" | "JWT">("IAM");
@@ -99,7 +104,10 @@ export default function AgentCreate({ user }: { user: api.User }) {
   const [loadErr, setLoadErr] = useState("");
   const [created, setCreated] = useState<api.Item | null>(null);
 
-  const jwtForced = useMemo(() => needsJwt(mcps, mcpSel), [mcps, mcpSel]);
+  const gateways = useMemo(() => mcps.filter(isGateway), [mcps]);
+  const plainMcps = useMemo(() => mcps.filter((i) => !isGateway(i)), [mcps]);
+  const allMcpIds = useMemo(() => [...gwSel, ...mcpSel], [gwSel, mcpSel]);
+  const jwtForced = useMemo(() => needsJwt(mcps, allMcpIds), [mcps, allMcpIds]);
   useEffect(() => { if (jwtForced) setAuthKind("JWT"); }, [jwtForced]);
 
   useEffect(() => {
@@ -124,13 +132,14 @@ export default function AgentCreate({ user }: { user: api.User }) {
     try {
       setCreated(await api.createAgent({
         name, model, system_prompt: mode === "text" ? text : "", prompt_id: mode === "registry" ? promptId : null,
-        mcp_ids: mcpSel, skill_ids: skillSel, auth: jwtForced ? "JWT" : authKind,
+        mcp_ids: allMcpIds, skill_ids: skillSel, auth: jwtForced ? "JWT" : authKind,
       }));
     } catch (e: any) { setErr(e.message); }
     setBusy(false);
   }
   function reset() {
-    setStep(0); setName(""); setText(""); setPromptId(null); setMode("registry"); setMcpSel([]); setSkillSel([]);
+    setStep(0); setName(""); setText(""); setPromptId(null); setMode("registry");
+    setGwSel([]); setMcpSel([]); setSkillSel([]);
     setAuthKind("IAM"); setErr(""); setCreated(null);
   }
 
@@ -175,20 +184,25 @@ export default function AgentCreate({ user }: { user: api.User }) {
       </>)}
 
       {step === 2 && (<>
-        <p className="sub">사용할 MCP 를 선택합니다. 승인 필요 runtime 은 Gateway target 이므로 Gateway(예: gw-ai-portal)를 고르세요.</p>
-        <McpPick items={mcps} sel={mcpSel} toggle={toggle(setMcpSel)} empty="사용 가능한 MCP 가 없습니다." />
+        <p className="sub">AgentCore Gateway 를 선택합니다 (선택 사항). 승인 필요 runtime 은 Gateway target 이므로 해당 Gateway(예: gw-ai-portal)를 고르세요.</p>
+        <McpPick items={gateways} sel={gwSel} toggle={toggle(setGwSel)} empty="사용 가능한 Gateway 가 없습니다." />
       </>)}
 
       {step === 3 && (<>
+        <p className="sub">Runtime·Custom MCP 를 선택합니다 (선택 사항). Gateway 에 이미 붙은 target 은 앞 단계에서 Gateway 로 고르세요.</p>
+        <McpPick items={plainMcps} sel={mcpSel} toggle={toggle(setMcpSel)} empty="사용 가능한 Runtime·Custom MCP 가 없습니다." />
+      </>)}
+
+      {step === 4 && (<>
         <p className="sub">레지스트리의 Skill 을 하나 이상 선택합니다 (선택 사항).</p>
         <Pick items={skills} sel={skillSel} toggle={toggle(setSkillSel)} empty="선택할 수 있는 Skill 이 없습니다."
               sub={(i) => (i.data.source_type ?? "").toUpperCase()} />
       </>)}
 
-      {step === 4 && (<>
+      {step === 5 && (<>
         <div className="field" style={{ marginBottom: "1.25rem" }}><span className="lbl" style={{ marginBottom: ".4rem" }}>인증</span>
           {jwtForced ? (
-            <p className="hint">JWT Gateway MCP 가 선택되어 인증은 JWT 로 고정됩니다.</p>
+            <p className="hint">JWT Gateway 가 선택되어 인증은 JWT 로 고정됩니다.</p>
           ) : (
             <>
               <label style={{ display: "block", marginBottom: ".6rem" }}><input type="radio" checked={authKind === "IAM"} onChange={() => setAuthKind("IAM")} /> IAM <span className="hint">AWS 자격 증명(SigV4)으로 호출</span></label>
@@ -201,7 +215,8 @@ export default function AgentCreate({ user }: { user: api.User }) {
         <dl className="kv">
           <div><dt>이름</dt><dd className="mono">{name}</dd></div><div><dt>모델</dt><dd className="mono">{model}</dd></div>
           <div><dt>프롬프트</dt><dd>{mode === "registry" ? prompts.find((p) => p.id === promptId)?.name : text.trim() ? `직접 입력 (${text.trim().length}자)` : "없음"}</dd></div>
-          <div><dt>MCP</dt><dd>{mcps.filter((m) => mcpSel.includes(m.id)).map((m) => m.name).join(", ") || "없음"}</dd></div>
+          <div><dt>Gateway</dt><dd>{gateways.filter((m) => gwSel.includes(m.id)).map((m) => m.name).join(", ") || "없음"}</dd></div>
+          <div><dt>MCP</dt><dd>{plainMcps.filter((m) => mcpSel.includes(m.id)).map((m) => m.name).join(", ") || "없음"}</dd></div>
           <div><dt>Skill</dt><dd>{skills.filter((m) => skillSel.includes(m.id)).map((m) => m.name).join(", ") || "없음"}</dd></div>
           <div><dt>인증</dt><dd>{jwtForced ? "JWT" : authKind}</dd></div>
         </dl>

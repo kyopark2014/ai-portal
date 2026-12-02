@@ -306,7 +306,7 @@ def ensure_runtime_gateway_target(gateway_id: str, name: str, endpoint: str, tim
     """runtime MCP 를 Gateway 의 target 으로 붙인다(이미 있으면 그대로). READY 가 될 때까지 기다리고 targetId 를 돌려준다.
 
     target 이름은 gateway 안에서 유일해야 하고 영문·숫자·하이픈만 쓸 수 있어 record 이름(slug)을 하이픈으로 바꿔 쓴다.
-    runtime target 은 GATEWAY_IAM_ROLE + iamCredentialProvider(bedrock-agentcore) 가 필수다(installer_hr.py 와 같다).
+    runtime target 은 GATEWAY_IAM_ROLE + iamCredentialProvider(bedrock-agentcore) 가 필수다(hr-advisor installer 와 같다).
     """
     import time
     ensure_gateway_can_invoke_runtime()
@@ -364,12 +364,68 @@ def get_gateway(gateway_id: str, reg: str | None = None) -> dict:
         gatewayIdentifier=gateway_id)
 
 
-def list_gateway_target_names(gateway_id: str, reg: str | None = None) -> list[str]:
-    """Gateway 에 붙은 target 이름 목록(예: knowledge-mcp, hr-advisor)."""
+def delete_gateway(gateway_id: str, reg: str | None = None, timeout: int = 300) -> None:
+    """AgentCore Gateway 를 target 부터 지운다. 이미 없으면 무시한다.
+
+    target 이 남아 있으면 gateway 삭제가 거부되므로 전부 지운 뒤 gateway 를 삭제하고,
+    ResourceNotFound 가 될 때까지 기다린다.
+    """
+    import time
+    if not gateway_id:
+        return
+    c = boto3.client("bedrock-agentcore-control", region_name=reg or region(), config=_cfg)
+    try:
+        for t in c.list_gateway_targets(gatewayIdentifier=gateway_id).get("items", []):
+            tid = t.get("targetId")
+            if not tid:
+                continue
+            try:
+                c.delete_gateway_target(gatewayIdentifier=gateway_id, targetId=tid)
+            except Exception as e:  # noqa: BLE001
+                if not _is_not_found(e):
+                    raise
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            left = c.list_gateway_targets(gatewayIdentifier=gateway_id).get("items", [])
+            if not left:
+                break
+            time.sleep(3)
+        else:
+            raise RuntimeError(f"Gateway {gateway_id} target 삭제가 끝나지 않았습니다")
+        c.delete_gateway(gatewayIdentifier=gateway_id)
+    except Exception as e:  # noqa: BLE001
+        if _is_not_found(e):
+            return
+        raise
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            c.get_gateway(gatewayIdentifier=gateway_id)
+        except Exception as e:  # noqa: BLE001
+            if _is_not_found(e):
+                return
+            raise
+        time.sleep(3)
+    raise RuntimeError(f"Gateway {gateway_id} 삭제가 끝나지 않았습니다")
+
+
+def list_gateway_targets(gateway_id: str, reg: str | None = None) -> list[dict]:
+    """Gateway 에 붙은 target 목록(name·targetId·status). 삭제 확인·에이전트 생성 UI 용."""
     if not gateway_id:
         return []
     c = boto3.client("bedrock-agentcore-control", region_name=reg or region(), config=_cfg)
-    return [t["name"] for t in c.list_gateway_targets(gatewayIdentifier=gateway_id).get("items", []) if t.get("name")]
+    out = []
+    for t in c.list_gateway_targets(gatewayIdentifier=gateway_id).get("items", []):
+        name = t.get("name")
+        if not name:
+            continue
+        out.append({"name": name, "target_id": t.get("targetId", ""), "status": t.get("status", "")})
+    return out
+
+
+def list_gateway_target_names(gateway_id: str, reg: str | None = None) -> list[str]:
+    """Gateway 에 붙은 target 이름 목록(예: knowledge-mcp, hr-advisor)."""
+    return [t["name"] for t in list_gateway_targets(gateway_id, reg)]
 
 
 # ── Registry ────────────────────────────────────────────────────────

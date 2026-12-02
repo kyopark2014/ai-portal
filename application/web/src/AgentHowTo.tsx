@@ -135,7 +135,7 @@ def browser_login() -> str:
     threading.Thread(target=srv.handle_request, daemon=True).start()   # 콜백 한 번만 받는다
     url = f"https://{COGNITO_DOMAIN}/oauth2/authorize?" + urllib.parse.urlencode({
         "response_type": "code", "client_id": CLIENT_ID, "redirect_uri": REDIRECT, "scope": "openid email profile",
-        "state": state, "code_challenge": challenge, "code_challenge_method": "S256", "identity_provider": "Google"})
+        "state": state, "code_challenge": challenge, "code_challenge_method": "S256", "identity_provider": "EntraID"})
     print("브라우저에서 로그인하세요. 열리지 않으면 아래 주소를 여세요:\n" + url)
     webbrowser.open(url)
     for _ in range(300):                                               # 최대 5분 대기
@@ -176,7 +176,7 @@ function build(item: Item, clientId: string, domain: string): { code: string; no
     code: JWT_HARNESS.replace("__ARN__", arn).replace("__REGION__", region)
       .replace("__DOMAIN__", domain || "<COGNITO_DOMAIN>").replace("__CLIENT_ID__", clientId || "<COGNITO_APP_CLIENT_ID>"),
     notes: ["pip install -U boto3", "이 harness 는 JWT 인증이라 AWS 자격 증명(SigV4)으로 호출하면 \"requires OAuth Bearer token authentication\" 오류가 납니다. 위 예제는 Cognito 에서 받은 액세스 토큰을 Bearer 로 보냅니다.",
-            "test.py 로 저장해 실행하세요. 실행할 때마다 브라우저에서 Google 로그인하며, 토큰은 메모리에만 있습니다. 콜백 포트 8484 를 사용합니다(앱 클라이언트에 등록된 값).",
+            "test.py 로 저장해 실행하세요. 실행할 때마다 브라우저에서 Microsoft(Entra ID) 로그인하며, 토큰은 메모리에만 있습니다. 콜백 포트 8484 를 사용합니다(앱 클라이언트에 등록된 값).",
             "이 Agent 의 사용 신청이 승인된 계정으로 로그인해야 합니다."] };
   if (arn.includes(":harness/")) return {
     code: `import json

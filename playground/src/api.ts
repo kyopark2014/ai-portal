@@ -1,5 +1,5 @@
 export interface User { email: string; name: string; picture: string; role: "admin" | "user" }
-export interface PublicConfig { googleClientId: string }
+export interface PublicConfig { projectName?: string; cognitoDomain?: string; loginPath?: string; authProvider?: string }
 export interface AgentMeta { id: number; name: string; description: string; agent_type: string; auth: string; status: string }
 export interface Task { id: string; agent_id: number; title: string; pinned: boolean; created_at: number; updated_at: number }
 
@@ -49,8 +49,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const getConfig = () => call<PublicConfig>("/api/config");
 export const getMe = () => call<User>("/api/me");
-export const loginWithGoogle = (credential: string) => call<User>("/api/auth/google", json("POST", { credential }));
-export const logout = () => call<{ ok: boolean }>("/api/auth/logout", json("POST"));
+export const logout = () => call<{ ok: boolean; logoutUrl?: string }>("/api/auth/logout", json("POST"));
 
 const P = "/api/playground";
 export const listAgents = () => call<{ agents: AgentMeta[] }>(`${P}/agents`).then((r) => r.agents);
