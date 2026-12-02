@@ -834,7 +834,7 @@ def target_params(gateway_id: str, endpoint: str, name: str = TARGET_NAME) -> Di
 
 
 def websearch_target_params(gateway_id: str, name: str = WEBSEARCH_TARGET_NAME) -> Dict[str, Any]:
-    """create_gateway_target 인자. AWS 관리형 web-search connector(기존 gateway-websearch 와 같은 구성), gateway 서비스 역할로 호출."""
+    """create_gateway_target 인자. AWS 관리형 web-search connector(기존 managed-agent / web-search connector와 같은 구성), gateway 서비스 역할로 호출."""
     return dict(
         gatewayIdentifier=gateway_id, name=name, description=f"{name} (AgentCore web search)",
         targetConfiguration={"mcp": {"connector": {"source": {"connectorId": "web-search", "version": "1.1.0"},
