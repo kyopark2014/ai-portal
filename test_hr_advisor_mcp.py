@@ -4,7 +4,7 @@
 흐름:
   1. application/config.json 에서 gateway_iam_url(gw-ai-portal-iam, SigV4) 읽기
   2. SigV4 서명으로 MCP initialize → tools/list
-  3. HR Advisor 도구(query_hr / generate_query / execute_query) 찾기
+  3. HR Advisor 도구(query_hr / generate_query) 찾기
   4. query_hr 로 샘플 HR 질문 실행
 
 사용:
@@ -26,7 +26,7 @@ from botocore.awsrequest import AWSRequest
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / "application" / "config.json"
 DEFAULT_QUESTION = "부서별 인원 수를 알려줘"
-HR_TOOL_HINTS = ("query_hr", "generate_query", "execute_query")
+HR_TOOL_HINTS = ("query_hr", "generate_query")
 PROTOCOL_VERSION = "2025-03-26"
 
 

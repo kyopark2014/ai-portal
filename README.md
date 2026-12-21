@@ -75,7 +75,7 @@ flowchart LR
   subgraph WestGw["Gateway target (us-west-2)"]
     GW2["Gateway gw-websearch<br/>AWS_IAM"]
     INT["Lambda interceptor<br/>사용 승인 확인"]
-    HR["HR Advisor MCP<br/>Aurora text-to-SQL"]
+    HR["HR Advisor MCP<br/>read-only text-to-SQL"]
     WS["web-search connector"]
   end
 
@@ -143,22 +143,21 @@ sequenceDiagram
 
 ### HR Advisor
 
-**HR Advisor**는 Aurora PostgreSQL에 적재된 임직원 정보를 자연어(text-to-SQL)로 조회하는 MCP입니다. AgentCore **Runtime**으로 배포되고, JWT Gateway `gw-ai-portal`의 target(`hr-advisor`)으로 붙습니다. 호출 경로는 다음과 같습니다.
+**HR Advisor**는 임직원 샘플 정보(이미지에 포함된 CSV)를 컨테이너 안의 읽기 전용 SQLite로 자연어(text-to-SQL) 조회하는 MCP입니다. DB·시크릿이 없습니다. AgentCore **Runtime**으로 배포되고, JWT Gateway `gw-ai-portal`의 target(`hr-advisor`)으로 붙습니다. 호출 경로는 다음과 같습니다.
 
 ```text
-Claude Code / harness ─ Bearer ─▶ gw-ai-portal ─▶ interceptor(승인) ─▶ HR Advisor MCP ─▶ Aurora (Data API)
+Claude Code / harness ─ Bearer ─▶ gw-ai-portal ─▶ interceptor(승인) ─▶ HR Advisor MCP ─▶ 읽기 전용 SQLite
 ```
 
-- **설치**: `python installer.py --hr-only`(또는 전체 설치). `--hr-only`는 **`vpc_id`와 `gw-ai-portal`(`gateway_id`)가 이미 있을 때** 동작합니다 — 없으면 먼저 `python installer.py`(또는 `--gateway-only`). Aurora HR DB + 샘플 데이터 → `runtime/hr-advisor/installer.py`(IAM·ECR·Runtime) → `gw-ai-portal` target 등록. MCP만 재배포: `cd runtime/hr-advisor && python installer.py`. 제거: `python uninstaller.py`(또는 `cd runtime/hr-advisor && python uninstaller.py --yes` 로 MCP만).
+- **설치**: `python installer.py --hr-only`(또는 전체 설치). `--hr-only`는 **`vpc_id`와 `gw-ai-portal`(`gateway_id`)가 이미 있을 때** 동작합니다 — 없으면 먼저 `python installer.py`(또는 `--gateway-only`). `runtime/hr-advisor/installer.py`(IAM·ECR·Runtime) → `gw-ai-portal` target 등록. MCP만 재배포: `cd runtime/hr-advisor && python installer.py`. 제거: `python uninstaller.py`(또는 `cd runtime/hr-advisor && python uninstaller.py --yes` 로 MCP만).
 - **인증·인가**: Runtime 자체는 IAM으로 Gateway가 호출하고, **누가 쓸 수 있는지는 interceptor가 HR Advisor MCP의 `approved_users`로 검사**합니다. JWT Gateway(`gw-ai-portal`) 자체는 사용 신청이 없으며, `hr-advisor___…` tools/call 은 HR Advisor MCP 사용 신청·승인이 필요합니다.
 - **Gateway tool 이름**: `<target>___<tool>` 형태. 예: `hr-advisor___query_hr`.
 - **도구** (`runtime/hr-advisor/mcp_server_hr_advisor.py`):
 
 | Tool | 설명 |
 |---|---|
-| `query_hr(question)` | 자연어 → SQL 생성 + Aurora 실행 (권장) |
+| `query_hr(question)` | 자연어 → SQL 생성 + 읽기 전용 실행 (권장) |
 | `generate_query(question)` | SQL만 생성 |
-| `execute_query(sql)` | SELECT/WITH만 Aurora Data API로 실행 |
 
 같은 Gateway의 `knowledge-mcp` target과 달리, HR Advisor는 **승인 필요 runtime**으로 포털에 등록되어 target별 승인자 목록을 둡니다. IAM Gateway `gw-websearch`(web-search connector)와는 별 경로입니다.
 
@@ -174,7 +173,7 @@ Claude Code / harness ─ Bearer ─▶ gw-ai-portal ─▶ interceptor(승인) 
 | 에이전트 생성 | 마법사로 AgentCore harness 생성(Bedrock 직접 호출) | `agent_create.py` |
 | 프롬프트 테스트 | AWSome AI Gateway 로 모델 호출(SSE) | `chat.py` |
 | 저장소 | DynamoDB 단일 테이블(테스트만 SQLite) | `db.py`, `db_dynamo.py` |
-| HR Advisor MCP | Aurora text-to-SQL HR 조회. `gw-ai-portal` target | `runtime/hr-advisor/` → [HR Advisor](#hr-advisor) |
+| HR Advisor MCP | 읽기 전용 text-to-SQL HR 조회. `gw-ai-portal` target | `runtime/hr-advisor/` → [HR Advisor](#hr-advisor) |
 | interceptor Lambda | Gateway 요청마다 사용 승인 확인, 로그 | `lambda-interceptor/` → [AgentCore Gateway Interceptor](#agentcore-gateway-interceptor) |
 | 승인 알림 Lambda | Registry 승인 요청 → SES 메일 | `lambda-notify/` |
 | 설치 | VPC·ALB·ECR·ECS·CloudFront·Cognito·Gateway·Registry 일괄 생성 | `installer.py` |

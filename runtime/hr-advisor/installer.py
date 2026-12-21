@@ -3,11 +3,10 @@
 Unified installation script for hr-advisor MCP (AgentCore Runtime, IAM auth).
 
 Sequentially: IAM role → Docker/ECR → AgentCore runtime (+ resource policy).
-Format follows ob-note/MCP/search-note installer; Aurora env + Bedrock IAM.
+Format follows ob-note/MCP/search-note installer; Bedrock IAM only.
 
-Requires Aurora keys in local or parent config.json
-(hr_aurora_cluster_arn, hr_aurora_secret_arn). Create the DB first via
-`python installer.py --hr-only` (portal root) if needed.
+HR data is the bundled hr_data_sample.csv served from a read-only in-container
+SQLite, so no database, Secrets Manager or Data API permission is needed.
 
 Usage:
   cd runtime/hr-advisor && python installer.py
@@ -45,12 +44,11 @@ parent_config_path = str(
     Path(script_dir).resolve().parents[1] / "application" / "config.json"
 )
 
-MCP_DESCRIPTION = "AI Portal HR Advisor MCP (Aurora text-to-SQL)"
+MCP_DESCRIPTION = "AI Portal HR Advisor MCP (read-only text-to-SQL)"
 RUNTIME_PREFIX = "hr_advisor"
 ROLE_SLUG = "hr-advisor-mcp"
 CONFIG_PREFIX = "hr_advisor_mcp"
 DEFAULT_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
-DEFAULT_DB_NAME = "hrdb"
 
 
 def load_config() -> dict[str, Any]:
@@ -84,10 +82,6 @@ def load_config() -> dict[str, Any]:
         if parent.get("accountId"):
             config["accountId"] = parent["accountId"]
         for key in (
-            "hr_aurora_cluster_id",
-            "hr_aurora_cluster_arn",
-            "hr_aurora_secret_arn",
-            "hr_aurora_database",
             "hr_advisor_model_id",
             "hr_advisor_mcp_runtime_arn",
             "hr_advisor_mcp_url",
@@ -128,7 +122,6 @@ def load_config() -> dict[str, Any]:
 
     config.setdefault("projectName", "ai-portal")
     config.setdefault("project_name", config["projectName"])
-    config.setdefault("hr_aurora_database", DEFAULT_DB_NAME)
     config.setdefault("hr_advisor_model_id", DEFAULT_MODEL_ID)
 
     save_config_file(config)
@@ -180,10 +173,6 @@ def sync_parent_config(config: dict[str, Any]) -> None:
             "latest_image_tag"
         ) or config.get(f"{CONFIG_PREFIX}_image_tag")
         for key in (
-            "hr_aurora_cluster_id",
-            "hr_aurora_cluster_arn",
-            "hr_aurora_secret_arn",
-            "hr_aurora_database",
             "hr_advisor_model_id",
         ):
             if config.get(key):
@@ -218,23 +207,6 @@ def role_name_for(config: dict[str, Any]) -> str:
     return name
 
 
-def require_aurora(config: dict[str, Any]) -> bool:
-    missing = [
-        k
-        for k in ("hr_aurora_cluster_arn", "hr_aurora_secret_arn")
-        if not (config.get(k) or "").strip()
-    ]
-    if missing:
-        print(
-            "Error: missing Aurora config keys: "
-            + ", ".join(missing)
-            + "\n  Run `python installer.py --hr-only` from ai-portal root first, "
-            "or set them in config.json."
-        )
-        return False
-    return True
-
-
 # ============================================================================
 # IAM
 # ============================================================================
@@ -262,29 +234,9 @@ def create_trust_policy_for_bedrock(config: dict[str, Any]) -> dict[str, Any]:
 def inline_policy_document(config: dict[str, Any]) -> dict[str, Any]:
     region = config["region"]
     account_id = config["accountId"]
-    cluster_arn = config["hr_aurora_cluster_arn"]
-    secret_arn = config["hr_aurora_secret_arn"]
     return {
         "Version": "2012-10-17",
         "Statement": [
-            {
-                "Sid": "RdsDataApi",
-                "Effect": "Allow",
-                "Action": [
-                    "rds-data:ExecuteStatement",
-                    "rds-data:BatchExecuteStatement",
-                    "rds-data:BeginTransaction",
-                    "rds-data:CommitTransaction",
-                    "rds-data:RollbackTransaction",
-                ],
-                "Resource": [cluster_arn],
-            },
-            {
-                "Sid": "SecretsManagerGet",
-                "Effect": "Allow",
-                "Action": ["secretsmanager:GetSecretValue"],
-                "Resource": [secret_arn],
-            },
             {
                 "Sid": "BedrockConverse",
                 "Effect": "Allow",
@@ -339,7 +291,7 @@ def inline_policy_document(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_bedrock_agentcore_role(config: dict[str, Any]) -> Optional[str]:
-    """Create/update execution role with inline policy (RDS Data API + Bedrock)."""
+    """Create/update execution role with inline policy (Bedrock only)."""
     iam = boto3.client("iam")
     name = role_name_for(config)
     trust = create_trust_policy_for_bedrock(config)
@@ -386,8 +338,6 @@ def create_iam_policies() -> bool:
 
     try:
         config = load_config()
-        if not require_aurora(config):
-            return False
 
         print("\n1. Creating Bedrock AgentCore role...")
         role_arn = create_bedrock_agentcore_role(config)
@@ -684,9 +634,6 @@ def _runtime_env_vars(config: dict[str, Any]) -> dict[str, str]:
         "AWS_REGION": aws_region,
         "AWS_DEFAULT_REGION": aws_region,
         "PROJECT_NAME": config.get("projectName") or "ai-portal",
-        "AURORA_CLUSTER_ARN": config["hr_aurora_cluster_arn"],
-        "AURORA_SECRET_ARN": config["hr_aurora_secret_arn"],
-        "AURORA_DATABASE": config.get("hr_aurora_database") or DEFAULT_DB_NAME,
         "BEDROCK_MODEL_ID": config.get("hr_advisor_model_id") or DEFAULT_MODEL_ID,
     }
 
@@ -788,8 +735,6 @@ def create_agent_runtime() -> bool:
 
     try:
         config = load_config()
-        if not require_aurora(config):
-            return False
 
         aws_region = config["region"]
         repository_name = runtime_repository_name(config)
@@ -883,11 +828,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  - Project Name: {config.get('projectName')}")
     print(f"  - Region: {config.get('region')}")
     print(f"  - Account ID: {config.get('accountId')}")
-    print(f"  - Aurora cluster: {config.get('hr_aurora_cluster_arn')}")
     print(f"  - Model: {config.get('hr_advisor_model_id')}")
-
-    if not require_aurora(config):
-        return 1
 
     steps: list[tuple[str, Any]] = [
         ("Creating IAM policies and roles", create_iam_policies),

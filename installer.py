@@ -11,14 +11,14 @@
   7. ECS Fargate         cluster / task / service (desired=1)
   8. CloudFront          https 진입점 (*.cloudfront.net)
   +  Harness agent       `ai_portal` (MCP 테스트용. AgentCore Harness + 전용 실행 역할)
-  +  HR Advisor          Aurora DB + `runtime/hr-advisor/installer.py` → `gw-ai-portal` target
+  +  HR Advisor          `runtime/hr-advisor/installer.py` → `gw-ai-portal` target
 
 사용:
   python installer.py --registry-only       # Registry 만 생성
   python installer.py --notifications-only  # 승인 요청 메일 알림(SNS + EventBridge)만 구성
   python installer.py --harness-only        # MCP 테스트용 harness agent `ai_portal` 만 생성
   python installer.py --gateway-only        # AgentCore Gateway `gw-ai-portal`·`gw-websearch` (+ target, interceptor Lambda) 만 생성
-  python installer.py --hr-only             # Aurora + HR Advisor MCP Runtime(+ gw-ai-portal target)만 구성
+  python installer.py --hr-only             # HR Advisor MCP Runtime(+ gw-ai-portal target)만 구성
   python installer.py                       # 전체 설치
   python installer.py --skip-docker-build   # 인프라만 갱신(ECR 최신 이미지 재사용)
   python installer.py --image-only          # 이미지 빌드/푸시 후 서비스 재배포
@@ -27,7 +27,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import importlib.util
 import json
 import logging
@@ -75,22 +74,13 @@ glue = session.client("glue")
 athena = session.client("athena")
 agentcore = session.client("bedrock-agentcore-control")   # harness / gateway / runtime
 agent_registry = session.client("agent-registry-control")  # Registry (구 bedrock-agentcore Registry 네임스페이스는 2026-10-30 종료)
-rds = session.client("rds")
-rds_data = session.client("rds-data")
 
 TAGS = [{"Key": "Project", "Value": project_name}]
 BUCKET_NAME = f"storage-for-{project_name}-{account_id}-{region}"    # agentic-work 와 같은 규칙
 
-# HR Advisor (Aurora + runtime/hr-advisor MCP)
+# HR Advisor (runtime/hr-advisor MCP, 이미지 내 CSV → 읽기 전용 SQLite)
 HR_MCP_DIR = ROOT / "runtime" / "hr-advisor"
 HR_CONFIG_PATH = HR_MCP_DIR / "config.json"
-HR_CSV_PATH = HR_MCP_DIR / "hr_data_sample.csv"
-HR_DB_CLUSTER_ID = f"{project_name}-hr"
-HR_DB_INSTANCE_ID = f"{project_name}-hr-instance"
-HR_DB_NAME = "hrdb"
-HR_DB_MASTER_USER = "hradmin"
-HR_DB_SUBNET_GROUP = f"{project_name}-hr-subnet"
-HR_DB_SG_NAME = f"hr-aurora-for-{project_name}"
 HR_GATEWAY_TARGET_NAME = "hr-advisor"
 HR_DEFAULT_MODEL_ID = "global.anthropic.claude-sonnet-4-6"
 HR_TAGS = TAGS + [{"Key": "Component", "Value": "hr-advisor"}]
@@ -146,10 +136,6 @@ def _sync_hr_advisor_config(cfg: Dict[str, Any]) -> None:
             "projectName",
             "accountId",
             "region",
-            "hr_aurora_cluster_id",
-            "hr_aurora_cluster_arn",
-            "hr_aurora_secret_arn",
-            "hr_aurora_database",
             "hr_advisor_model_id",
             "hr_advisor_mcp_runtime_arn",
             "hr_advisor_mcp_url",
@@ -942,289 +928,7 @@ def ensure_gateways(recreate: bool = False) -> None:
     ensure_gateway(WEBSEARCH_REGION, websearch=True, cognito_jwt=False, name=WEBSEARCH_GATEWAY_NAME, recreate=recreate)
 
 
-# ── HR Advisor: Aurora + runtime/hr-advisor/installer.py + Gateway target ──
-
-def _hr_portal_vpc_and_subnets(cfg: Dict[str, Any]) -> Tuple[str, List[str]]:
-    vpc_id = cfg.get("vpc_id")
-    if not vpc_id:
-        raise RuntimeError(
-            "application/config.json 에 vpc_id 가 없습니다. "
-            "먼저 `python installer.py` 로 ai-portal 네트워크를 구성하세요."
-        )
-    subnets = ec2.describe_subnets(Filters=[{"Name": "vpc-id", "Values": [vpc_id]}])["Subnets"]
-    by_az: Dict[str, str] = {}
-    for sn in sorted(subnets, key=lambda s: s["SubnetId"]):
-        by_az.setdefault(sn["AvailabilityZone"], sn["SubnetId"])
-    subnet_ids = list(by_az.values())
-    if len(subnet_ids) < 2:
-        raise RuntimeError(
-            f"VPC {vpc_id} 에 서로 다른 AZ 서브넷이 2개 이상 필요합니다 "
-            f"(found {len(subnet_ids)})"
-        )
-    return vpc_id, subnet_ids[:2]
-
-
-def _ensure_hr_db_network(cfg: Dict[str, Any]) -> Dict[str, str]:
-    logger.info("HR Advisor [1/4] Aurora DB subnet group / security group")
-    vpc_id, subnet_ids = _hr_portal_vpc_and_subnets(cfg)
-    try:
-        rds.describe_db_subnet_groups(DBSubnetGroupName=HR_DB_SUBNET_GROUP)
-        logger.warning("DB subnet group exists: %s", HR_DB_SUBNET_GROUP)
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "DBSubnetGroupNotFoundFault":
-            raise
-        rds.create_db_subnet_group(
-            DBSubnetGroupName=HR_DB_SUBNET_GROUP,
-            DBSubnetGroupDescription=f"HR Advisor Aurora subnets for {project_name}",
-            SubnetIds=subnet_ids,
-            Tags=HR_TAGS,
-        )
-        logger.info("✓ Created DB subnet group: %s", HR_DB_SUBNET_GROUP)
-
-    existing_sg = ec2.describe_security_groups(
-        Filters=[
-            {"Name": "group-name", "Values": [HR_DB_SG_NAME]},
-            {"Name": "vpc-id", "Values": [vpc_id]},
-        ]
-    )["SecurityGroups"]
-    if existing_sg:
-        sg_id = existing_sg[0]["GroupId"]
-        logger.warning("Security group exists: %s (%s)", HR_DB_SG_NAME, sg_id)
-    else:
-        sg_id = ec2.create_security_group(
-            GroupName=HR_DB_SG_NAME,
-            Description="HR Advisor Aurora (Data API; no inbound required)",
-            VpcId=vpc_id,
-            TagSpecifications=[{
-                "ResourceType": "security-group",
-                "Tags": HR_TAGS + [{"Key": "Name", "Value": HR_DB_SG_NAME}],
-            }],
-        )["GroupId"]
-        logger.info("✓ Created security group: %s", sg_id)
-
-    info = {
-        "hr_aurora_vpc_id": vpc_id,
-        "hr_aurora_subnet_group": HR_DB_SUBNET_GROUP,
-        "hr_aurora_sg_id": sg_id,
-    }
-    save_config(**info)
-    return info
-
-
-def _wait_hr_cluster_available(cluster_id: str, timeout: int = 1800) -> Dict[str, Any]:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        cluster = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
-        status = cluster.get("Status", "")
-        logger.info("  Aurora cluster status: %s", status)
-        if status == "available":
-            return cluster
-        if status in ("deleting", "incompatible-network", "migration-failed"):
-            raise RuntimeError(f"Aurora cluster terminal status: {status}")
-        time.sleep(20)
-    raise TimeoutError(f"Timed out waiting for Aurora cluster {cluster_id}")
-
-
-def _wait_hr_instance_available(instance_id: str, timeout: int = 1800) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        inst = rds.describe_db_instances(DBInstanceIdentifier=instance_id)["DBInstances"][0]
-        status = inst.get("DBInstanceStatus", "")
-        logger.info("  Aurora instance status: %s", status)
-        if status == "available":
-            return
-        if status in ("deleting", "failed", "incompatible-network"):
-            raise RuntimeError(f"Aurora instance terminal status: {status}")
-        time.sleep(20)
-    raise TimeoutError(f"Timed out waiting for Aurora instance {instance_id}")
-
-
-def _ensure_hr_aurora_cluster(net: Dict[str, str]) -> Dict[str, str]:
-    logger.info("HR Advisor [2/4] Aurora Serverless v2 cluster (Data API)")
-    try:
-        rds.describe_db_clusters(DBClusterIdentifier=HR_DB_CLUSTER_ID)
-        logger.warning("Aurora cluster exists: %s", HR_DB_CLUSTER_ID)
-    except ClientError as e:
-        if e.response["Error"]["Code"] != "DBClusterNotFoundFault":
-            raise
-        logger.info("  Creating Aurora cluster: %s", HR_DB_CLUSTER_ID)
-        rds.create_db_cluster(
-            DBClusterIdentifier=HR_DB_CLUSTER_ID,
-            Engine="aurora-postgresql",
-            EngineVersion="16.8",
-            DatabaseName=HR_DB_NAME,
-            MasterUsername=HR_DB_MASTER_USER,
-            ManageMasterUserPassword=True,
-            DBSubnetGroupName=net["hr_aurora_subnet_group"],
-            VpcSecurityGroupIds=[net["hr_aurora_sg_id"]],
-            ServerlessV2ScalingConfiguration={
-                "MinCapacity": 0.0,
-                "MaxCapacity": 1.0,
-                "SecondsUntilAutoPause": 1800,
-            },
-            StorageEncrypted=True,
-            EnableHttpEndpoint=True,
-            DeletionProtection=False,
-            BackupRetentionPeriod=1,
-            Tags=HR_TAGS,
-        )
-
-    cluster = _wait_hr_cluster_available(HR_DB_CLUSTER_ID)
-    cluster_arn = cluster["DBClusterArn"]
-    secret_arn = (cluster.get("MasterUserSecret") or {}).get("SecretArn") or ""
-    if not secret_arn:
-        time.sleep(5)
-        cluster = rds.describe_db_clusters(DBClusterIdentifier=HR_DB_CLUSTER_ID)["DBClusters"][0]
-        secret_arn = (cluster.get("MasterUserSecret") or {}).get("SecretArn") or ""
-    if not secret_arn:
-        raise RuntimeError("Aurora MasterUserSecret.SecretArn 을 찾지 못했습니다")
-
-    if not cluster.get("HttpEndpointEnabled"):
-        logger.info("  Enabling Data API (HTTP endpoint)")
-        try:
-            rds.enable_http_endpoint(ResourceArn=cluster_arn)
-        except ClientError as e:
-            logger.warning("  enable_http_endpoint: %s", e)
-
-    try:
-        rds.describe_db_instances(DBInstanceIdentifier=HR_DB_INSTANCE_ID)
-        logger.warning("Aurora instance exists: %s", HR_DB_INSTANCE_ID)
-    except ClientError as e:
-        if e.response["Error"]["Code"] not in ("DBInstanceNotFound", "DBInstanceNotFoundFault"):
-            raise
-        logger.info("  Creating Aurora Serverless v2 instance: %s", HR_DB_INSTANCE_ID)
-        rds.create_db_instance(
-            DBInstanceIdentifier=HR_DB_INSTANCE_ID,
-            DBInstanceClass="db.serverless",
-            Engine="aurora-postgresql",
-            DBClusterIdentifier=HR_DB_CLUSTER_ID,
-            PubliclyAccessible=False,
-            Tags=HR_TAGS,
-        )
-    _wait_hr_instance_available(HR_DB_INSTANCE_ID)
-
-    info = {
-        "hr_aurora_cluster_id": HR_DB_CLUSTER_ID,
-        "hr_aurora_cluster_arn": cluster_arn,
-        "hr_aurora_secret_arn": secret_arn,
-        "hr_aurora_database": HR_DB_NAME,
-        "hr_aurora_instance_id": HR_DB_INSTANCE_ID,
-        "hr_advisor_model_id": HR_DEFAULT_MODEL_ID,
-    }
-    save_config(**info)
-    logger.info("✓ Aurora ready: %s", cluster_arn)
-    return info
-
-
-def _hr_exec_sql(cluster_arn: str, secret_arn: str, sql: str) -> Dict[str, Any]:
-    return rds_data.execute_statement(
-        resourceArn=cluster_arn,
-        secretArn=secret_arn,
-        database=HR_DB_NAME,
-        sql=sql.rstrip(";"),
-    )
-
-
-def _hr_batch_insert(
-    cluster_arn: str,
-    secret_arn: str,
-    sql: str,
-    parameter_sets: List[List[Dict[str, Any]]],
-    chunk: int = 50,
-) -> None:
-    for i in range(0, len(parameter_sets), chunk):
-        part = parameter_sets[i : i + chunk]
-        rds_data.batch_execute_statement(
-            resourceArn=cluster_arn,
-            secretArn=secret_arn,
-            database=HR_DB_NAME,
-            sql=sql,
-            parameterSets=part,
-        )
-        logger.info("  Inserted rows %s–%s", i + 1, i + len(part))
-
-
-def _load_hr_sample_data(db: Dict[str, str]) -> None:
-    logger.info("HR Advisor [3/4] Creating employees table and loading %s", HR_CSV_PATH.name)
-    if not HR_CSV_PATH.is_file():
-        raise FileNotFoundError(f"CSV not found: {HR_CSV_PATH}")
-
-    cluster_arn = db["hr_aurora_cluster_arn"]
-    secret_arn = db["hr_aurora_secret_arn"]
-    ddl = """
-    CREATE TABLE IF NOT EXISTS employees (
-        emp_id      VARCHAR(32) PRIMARY KEY,
-        name        VARCHAR(100) NOT NULL,
-        gender      VARCHAR(10),
-        birth_date  DATE,
-        address     VARCHAR(255),
-        department  VARCHAR(100),
-        job_title   VARCHAR(100),
-        job_grade   VARCHAR(50),
-        hire_date   DATE,
-        email       VARCHAR(255),
-        phone       VARCHAR(50)
-    )
-    """
-    last_err: Optional[Exception] = None
-    for attempt_n in range(1, 13):
-        try:
-            _hr_exec_sql(cluster_arn, secret_arn, ddl)
-            last_err = None
-            break
-        except ClientError as e:
-            last_err = e
-            logger.warning("  Data API not ready (attempt %s/12): %s", attempt_n, e)
-            time.sleep(15)
-    if last_err:
-        raise last_err
-
-    count_resp = _hr_exec_sql(cluster_arn, secret_arn, "SELECT COUNT(*) FROM employees")
-    existing = int(
-        (count_resp.get("records") or [[{"longValue": 0}]])[0][0].get("longValue", 0)
-    )
-    if existing > 0:
-        logger.warning("employees 테이블에 이미 %s행이 있어 CSV 적재를 건너뜁니다", existing)
-        return
-
-    insert_sql = (
-        "INSERT INTO employees "
-        "(emp_id, name, gender, birth_date, address, department, "
-        "job_title, job_grade, hire_date, email, phone) "
-        "VALUES (:emp_id, :name, :gender, :birth_date, :address, :department, "
-        ":job_title, :job_grade, :hire_date, :email, :phone)"
-    )
-    parameter_sets: List[List[Dict[str, Any]]] = []
-    with HR_CSV_PATH.open(newline="", encoding="utf-8-sig") as f:
-        for row in csv.DictReader(f):
-            parameter_sets.append([
-                {"name": "emp_id", "value": {"stringValue": row["emp_id"].strip()}},
-                {"name": "name", "value": {"stringValue": row["name"].strip()}},
-                {"name": "gender", "value": {"stringValue": row["gender"].strip()}},
-                {
-                    "name": "birth_date",
-                    "value": {"stringValue": row["birth_date"].strip()},
-                    "typeHint": "DATE",
-                },
-                {"name": "address", "value": {"stringValue": row["address"].strip()}},
-                {"name": "department", "value": {"stringValue": row["department"].strip()}},
-                {"name": "job_title", "value": {"stringValue": row["job_title"].strip()}},
-                {"name": "job_grade", "value": {"stringValue": row["job_grade"].strip()}},
-                {
-                    "name": "hire_date",
-                    "value": {"stringValue": row["hire_date"].strip()},
-                    "typeHint": "DATE",
-                },
-                {"name": "email", "value": {"stringValue": row["email"].strip()}},
-                {"name": "phone", "value": {"stringValue": row["phone"].strip()}},
-            ])
-
-    _hr_batch_insert(cluster_arn, secret_arn, insert_sql, parameter_sets)
-    verify = _hr_exec_sql(cluster_arn, secret_arn, "SELECT COUNT(*) FROM employees")
-    total = int((verify.get("records") or [[{"longValue": 0}]])[0][0].get("longValue", 0))
-    logger.info("✓ Loaded %s employee rows", total)
-    save_config(hr_aurora_row_count=total)
-
+# ── HR Advisor: runtime/hr-advisor/installer.py + Gateway target (데이터는 이미지 내 CSV → 읽기 전용 SQLite) ──
 
 def _load_hr_advisor_installer():
     path = HR_MCP_DIR / "installer.py"
@@ -1407,7 +1111,7 @@ def _attach_hr_gateway_target(gateway_id: str, mcp_url: str) -> str:
                 created = agentcore.create_gateway_target(
                     gatewayIdentifier=gateway_id,
                     name=HR_GATEWAY_TARGET_NAME,
-                    description="AgentCore Runtime MCP (HR Advisor / Aurora text-to-SQL)",
+                    description="AgentCore Runtime MCP (HR Advisor / read-only text-to-SQL)",
                     targetConfiguration=target_configuration,
                     credentialProviderConfigurations=credential_provider_configurations,
                 )
@@ -1418,7 +1122,7 @@ def _attach_hr_gateway_target(gateway_id: str, mcp_url: str) -> str:
                     gatewayIdentifier=gateway_id,
                     targetId=target_id,
                     name=HR_GATEWAY_TARGET_NAME,
-                    description="AgentCore Runtime MCP (HR Advisor / Aurora text-to-SQL)",
+                    description="AgentCore Runtime MCP (HR Advisor / read-only text-to-SQL)",
                     targetConfiguration=target_configuration,
                     credentialProviderConfigurations=credential_provider_configurations,
                 )
@@ -1463,7 +1167,7 @@ def _ensure_hr_gateway_target(mcp_info: Dict[str, str]) -> Dict[str, str]:
 
 
 def ensure_hr_advisor(*, skip_docker: bool = False) -> Dict[str, str]:
-    """Aurora HR DB + hr-advisor MCP Runtime + `gw-ai-portal` target.
+    """hr-advisor MCP Runtime + `gw-ai-portal` target (DB 없음: 이미지 내 CSV 를 읽기 전용 SQLite 로 조회).
 
     MCP 배포는 `runtime/hr-advisor/installer.py` 에 위임한다.
     VPC(`vpc_id`)와 gateway(`gateway_id`)가 config.json 에 있어야 한다.
@@ -1475,10 +1179,7 @@ def ensure_hr_advisor(*, skip_docker: bool = False) -> Dict[str, str]:
         raise RuntimeError(
             "gateway_id 가 없습니다. `python installer.py --gateway-only` 를 먼저 실행하세요."
         )
-    logger.info("HR Advisor: Aurora + runtime/hr-advisor/installer.py → gw-ai-portal target")
-    net = _ensure_hr_db_network(cfg)
-    db = _ensure_hr_aurora_cluster(net)
-    _load_hr_sample_data(db)
+    logger.info("HR Advisor: runtime/hr-advisor/installer.py → gw-ai-portal target")
     mcp_info = _deploy_hr_advisor_mcp(skip_docker=skip_docker)
     target_info = _ensure_hr_gateway_target(mcp_info)
     mcp_info.update(target_info)
@@ -2546,7 +2247,7 @@ def main() -> None:
     ap.add_argument("--recreate-gateway", action="store_true",
                     help="gateway 의 인증 방식이 기대와 다르면 gateway·target 을 삭제하고 다시 만든다(ID·URL 이 바뀐다)")
     ap.add_argument("--hr-only", action="store_true",
-                    help="Aurora + HR Advisor MCP Runtime을 만들고 gw-ai-portal target으로 등록")
+                    help="HR Advisor MCP Runtime을 만들고 gw-ai-portal target으로 등록")
     ap.add_argument("--domain-only", action="store_true", help="커스텀 도메인(인증서·CloudFront 별칭·DNS)만 설정하고 종료")
     ap.add_argument("--auto-approval", action="store_true", help="Registry auto-approval 켜기(기본: 꺼짐)")
     ap.add_argument("--skip-docker-build", action="store_true", help="ECR 의 최신 이미지를 재사용")
@@ -2632,7 +2333,7 @@ def main() -> None:
     gateway_secret_arn = ensure_gateway_secret()
     roles = create_ecs_roles([secret_arn] + ([gateway_secret_arn] if gateway_secret_arn else []))
     net = create_vpc()
-    save_config(vpc_id=net["vpc_id"])  # HR Advisor Aurora 가 VPC 를 재사용
+    save_config(vpc_id=net["vpc_id"])  # VPC 정보를 config 에 저장
     hr_info = ensure_hr_advisor(skip_docker=args.skip_docker_build)
     alb = create_alb(net)
     repo_uri = ensure_ecr()

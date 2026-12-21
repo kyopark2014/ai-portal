@@ -1,4 +1,4 @@
-"""Streamable-HTTP MCP server: HR 정보를 Aurora에서 text-to-SQL로 조회."""
+"""Streamable-HTTP MCP server: HR 정보를 읽기 전용 SQLite 에서 text-to-SQL로 조회."""
 
 from __future__ import annotations
 
@@ -21,10 +21,9 @@ try:
     mcp = MCPServer(
         name="hr-advisor",
         instructions=(
-            "You look up HR employee information stored in an Aurora PostgreSQL "
-            "database (employees table). Prefer query_hr for natural-language "
-            "questions; use generate_query / execute_query when the caller needs "
-            "to inspect or adjust SQL. Only SELECT/WITH queries are allowed."
+            "You look up HR employee information (employees table) from a "
+            "read-only dataset. Use query_hr for natural-language questions; "
+            "generate_query only shows the SQL that would be used."
         ),
     )
     logger.info("MCP server initialized successfully")
@@ -36,7 +35,7 @@ except Exception as e:
 @mcp.tool()
 def generate_query(question: str) -> str:
     """
-    Generate a PostgreSQL SELECT for the HR employees table.
+    Generate a SQLite SELECT for the HR employees table.
 
     question: natural-language HR question (Korean or English)
     return: SQL statement only
@@ -52,28 +51,9 @@ def generate_query(question: str) -> str:
 
 
 @mcp.tool()
-def execute_query(sql: str) -> str:
-    """
-    Execute a read-only SQL statement against the HR Aurora database.
-
-    sql: SELECT/WITH statement generated for the employees table
-    return: JSON rows, or an error message starting with
-        'An error occurred while executing the query:'
-    """
-    logger.info("execute_query --> sql=%s", sql)
-    try:
-        result = hr_text2ql.execute_query(sql)
-        logger.info("result length: %s", len(result) if result else 0)
-        return result
-    except Exception as e:
-        logger.error("Error in execute_query: %s", e)
-        return f"An error occurred while executing the query: {e}"
-
-
-@mcp.tool()
 def query_hr(question: str) -> str:
     """
-    Answer an HR question by generating SQL and querying Aurora.
+    Answer an HR question by generating SQL and querying the read-only dataset.
 
     question: natural-language question about employees
         (department headcount, employee lookup, tenure, etc.)
