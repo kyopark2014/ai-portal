@@ -25,6 +25,13 @@ log.setLevel(logging.INFO)
 ENFORCE = os.environ.get("ENFORCE_GROUPS", "1") != "0"      # 0 이면 검사하지 않고 로그만(롤백용)
 # 연결 정보(initialize·ping·알림)는 어떤 MCP 를 쓰는지가 아직 정해지지 않았으므로 승인 없이 통과시킨다. 실제 목록·호출은 검사한다.
 OPEN_METHODS = {"initialize", "ping", "notifications/initialized", "notifications/cancelled"}
+# JWT 게이트웨이 호출에 허용되는 메서드. 목록 밖의 메서드는 사전에 차단한다(fail-closed).
+ALLOWED_METHODS = {"initialize", "ping", "notifications/initialized", "notifications/cancelled",
+                   "tools/list", "tools/call",
+                   "resources/list", "resources/read", "resources/templates/list",
+                   "resources/subscribe", "resources/unsubscribe",
+                   "prompts/list", "prompts/get",
+                   "logging/setLevel", "completion/complete", "roots/list"}
 
 
 def _bearer_claims(headers) -> dict | None:
@@ -99,11 +106,11 @@ def _refresh_ids() -> None:
                 continue
             sk = it["sk"]["S"]
             if d.get("kind") == "gateway" and d.get("gateway_id"):
-                gateways[d["gateway_id"]] = sk
+                gateways[str(d["gateway_id"]).lower()] = sk                # 대소문자 무관 조회
             elif d.get("kind") == "runtime" and d.get("approval_required") and d.get("approval_gateway_id"):
                 slug = _target_slug(it.get("name", {}).get("S") or "")
                 if slug:
-                    targets[f"{d['approval_gateway_id']}|{slug}"] = sk
+                    targets[f"{str(d['approval_gateway_id']).lower()}|{slug.lower()}"] = sk
         start = r.get("LastEvaluatedKey")
         if not start:
             break
@@ -126,6 +133,8 @@ def _load_item(sk: str) -> dict | None:
 
 
 def _maybe_refresh(gw: str, target: str = "") -> None:
+    gw = (gw or "").lower()
+    target = (target or "").lower()
     age = time.time() - _ids["at"]
     need = age > ID_CACHE_SECONDS
     if not need and gw and gw not in _ids["map"] and age > MISS_REFRESH_SECONDS:
@@ -137,6 +146,7 @@ def _maybe_refresh(gw: str, target: str = "") -> None:
 
 
 def _gateway_item(gw: str) -> dict | None:
+    gw = (gw or "").lower()
     _maybe_refresh(gw)
     sk = _ids["map"].get(gw)
     return _load_item(sk) if sk else None
@@ -146,6 +156,8 @@ def _target_item(gw: str, target: str) -> dict | None:
     """승인 필요 runtime 이 이 gateway target 으로 묶여 있으면 그 MCP 항목. 없으면 None(gateway 기본 target)."""
     if not target:
         return None
+    gw = (gw or "").lower()
+    target = target.lower()
     _maybe_refresh(gw, target)
     sk = (_ids.get("targets") or {}).get(f"{gw}|{target}")
     return _load_item(sk) if sk else None
@@ -153,6 +165,7 @@ def _target_item(gw: str, target: str) -> dict | None:
 
 def _approved_bound_targets(gw: str, email: str) -> set[str]:
     """이 gateway 에 묶인 승인 필요 runtime 중 이 사용자가 승인된 target 이름 집합."""
+    gw = (gw or "").lower()
     _maybe_refresh(gw)
     out, prefix = set(), f"{gw}|"
     for key, sk in list((_ids.get("targets") or {}).items()):
@@ -166,33 +179,39 @@ def _approved_bound_targets(gw: str, email: str) -> set[str]:
 
 def _is_approved(claims: dict, gw: str, target: str = "") -> bool:
     """토큰 사용자가 이 요청을 쓸 수 있는가.
-    JWT 로 이메일을 알 수 있으면 gateway 기본 경로(tools/list·knowledge-mcp 등)는 허용한다.
+    JWT 로 이메일을 알 수 있고 gateway 가 포털에 등록된 것이면 gateway 기본 경로(tools/list·knowledge-mcp 등)는 허용한다.
     tools/call 의 target 이 승인 필요 runtime 이면 그 runtime 의 approved_users 만 본다.
-    확인 못하면 False(fail-closed)."""
+    확인 못하거나 gateway / target 을 알 수 없으면 False(fail-closed)."""
     try:
+        gw = (gw or "").lower()
+        target = (target or "").lower()
         email = _email(claims)
         if not email:
+            return False
+        if not gw or _gateway_item(gw) is None:                  # 포털이 모르는 gateway 는 거절
             return False
         if target:
             bound = _target_item(gw, target)
             if bound is not None:
                 return email in bound["approved"]
-        return True                                            # JWT Gateway: 기본 target·목록은 인증만으로 충분
+        return True                                              # JWT Gateway: 기본 target·목록은 인증만으로 충분
     except Exception as e:  # noqa: BLE001  (조회 실패·권한·네트워크 모두 거절)
         log.warning(json.dumps({"interceptor": "ai-portal", "approval_lookup_failed": type(e).__name__}))
         return False
 
 
 def _gateway_id(mcp: dict) -> str:
-    """요청이 들어온 gateway. Host 헤더(<gateway-id>.gateway.bedrock-agentcore.<region>.amazonaws.com)에서 읽는다."""
+    """요청이 들어온 gateway. Host 헤더(<gateway-id>.gateway.bedrock-agentcore.<region>.amazonaws.com)에서 읽는다.
+    DNS·HTTP Host 는 대소문자 무관이므로 소문자로 정규화한다."""
     h = (mcp.get("gatewayRequest") or {}).get("headers") or {}
     host = next((v for k, v in h.items() if str(k).lower() == "host"), "")
-    return host.split(".")[0] if isinstance(host, str) else ""
+    return host.split(".")[0].lower() if isinstance(host, str) else ""
 
 
 def _tool_target(name: str) -> str:
-    """Gateway tool 이름(`<target>___<tool>`)에서 target. 구분자가 없으면 ''."""
-    return name.partition("___")[0] if isinstance(name, str) and "___" in name else ""
+    """Gateway tool 이름(`<target>___<tool>`)에서 target. 구분자가 없으면 ''.
+    Gateway target 이름은 DNS 라벨 규칙을 따르므로 소문자로 정규화한다."""
+    return name.partition("___")[0].lower() if isinstance(name, str) and "___" in name else ""
 
 
 def _rpc_target(rpc: dict) -> str:
@@ -208,6 +227,7 @@ def _tool_visible(gw: str, name: str, approved_targets: set[str]) -> bool:
     """tools/list 항목을 이 사용자에게 보일지.
     승인 필요 runtime target 이면 그 승인만, 그 외(gateway 기본 target)는 JWT 인증만으로 보인다."""
     target = _tool_target(name)
+    gw = (gw or "").lower()
     if target and f"{gw}|{target}" in (_ids.get("targets") or {}):
         return target in approved_targets
     return True
@@ -215,18 +235,25 @@ def _tool_visible(gw: str, name: str, approved_targets: set[str]) -> bool:
 
 def _filter_tools_list(mcp: dict, body: dict) -> dict:
     """tools/list 응답에서 미승인 runtime target 의 tool 을 뺀다. IAM·비목록·ENFORCE 꺼짐은 그대로.
-    조회 실패·이메일 없음은 빈 목록(fail-closed). gateway 기본 target 은 JWT 만으로 남긴다."""
+    조회 실패·이메일 없음·배치(배열) 요청은 빈 목록(fail-closed). gateway 기본 target 은 JWT 만으로 남긴다."""
     if not ENFORCE:
         return body
-    req = _rpc((mcp.get("gatewayRequest") or {}).get("body"))
-    if (req.get("method") or "") != "tools/list":
-        return body
-    result = body.get("result")
-    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
-        return body
+    raw_req = (mcp.get("gatewayRequest") or {}).get("body")
+    if isinstance(raw_req, str):
+        try:
+            raw_req = json.loads(raw_req)
+        except ValueError:
+            raw_req = None
     claims = _bearer_claims((mcp.get("gatewayRequest") or {}).get("headers"))
     if claims is None:
         return body                                                     # IAM 등: 필터하지 않음
+    result = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+        return body
+    if not isinstance(raw_req, dict):                                   # 배치 배열 등 비‑객체 요청은 전수 숨김
+        return {**body, "result": {**result, "tools": []}}
+    if (raw_req.get("method") or "") != "tools/list":
+        return body
     gw = _gateway_id(mcp)
     if not gw:
         return {**body, "result": {**result, "tools": []}}
@@ -256,6 +283,12 @@ def decide(point: str, rpc: dict, mcp: dict | None = None) -> dict:
     """
     mcp = mcp or {}
     ctx = (mcp.get("gatewayRequest") or {}).get("context") or {}
+    raw_body = (mcp.get("gatewayRequest") or {}).get("body")
+    if isinstance(raw_body, str):
+        try:
+            raw_body = json.loads(raw_body)
+        except ValueError:
+            raw_body = None
     claims = _bearer_claims((mcp.get("gatewayRequest") or {}).get("headers"))
     if claims is None:
         if isinstance(ctx, dict) and ctx.get("identity"):
@@ -263,8 +296,15 @@ def decide(point: str, rpc: dict, mcp: dict | None = None) -> dict:
         if (rpc.get("method") or "") in OPEN_METHODS:
             return {"action": "accept"}
         return {"action": "block", "message": "인증 정보를 확인할 수 없어 요청을 거절했습니다"}
-    if (rpc.get("method") or "") in OPEN_METHODS:
+    # JWT 게이트웨이: 단일 JSON 객체가 아닌 본문(배치 배열·null·문자열 등)은 거절
+    if raw_body is not None and not isinstance(raw_body, dict):
+        return {"action": "block", "message": "지원하지 않는 요청 형식입니다"}
+    method = rpc.get("method") or ""
+    if method in OPEN_METHODS:
         return {"action": "accept"}
+    # JWT 게이트웨이: 허용된 메서드 외에는 모두 거절(fail-closed)
+    if method not in ALLOWED_METHODS:
+        return {"action": "block", "message": "지원하지 않는 메서드입니다"}
     gw = _gateway_id(mcp)
     if gw and _is_approved(claims, gw, _rpc_target(rpc)):
         return {"action": "accept"}

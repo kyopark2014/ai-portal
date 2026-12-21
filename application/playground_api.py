@@ -36,7 +36,7 @@ def usable_agent(item_id: int, user: auth.User) -> dict:
     """사용 승인된 agent 를 돌려준다. 보이지 않으면 404, 승인 전이면 403, 호출할 수 없는 종류면 422."""
     it = catalog.visible_item(item_id, user, "agent")
     usage.require_use(it, user)
-    agent_test.target_of(it)
+    agent_test.target_of(it, user)
     return it
 
 
@@ -54,7 +54,7 @@ def agents(user: auth.User = Depends(auth.current_user)):
         if not usage.can_use(it, user):
             continue
         try:
-            agent_test.target_of(it)
+            agent_test.target_of(it, user)
         except HTTPException:
             continue                                   # ARN 이 없거나 MCP runtime 등 대화할 수 없는 항목
         out.append(_meta(it))

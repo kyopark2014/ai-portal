@@ -441,3 +441,70 @@ def test_log_failure_never_blocks_the_request(lam, monkeypatch):
 def test_no_stream_means_no_logging_and_target_is_path_safe(lam):
     assert lam.LOG_STREAM == "" and lam.handler(req(), None)["interceptorOutputVersion"] == "1.0"
     assert lam._safe_part("../../x/y") == ".._.._x_y" and lam._safe_part("") == "unknown"
+
+
+# ── 디드-바이-디폴트: 비-객체 요청·대소문자 Host·미등록 메서드·미등록 gateway 는 거절 ──
+def test_batch_body_is_blocked_and_not_forwarded(lam, aws):
+    """JSON-RPC 배치(배열)로 감싼 tools/call 은 승인 검사를 우회할 수 없다— 단일 JSON 객체가 아닌 본문은 거절한다."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["someone-else@x.com"]}])
+    ev = jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={"q": "x"})
+    ev["mcp"]["gatewayRequest"]["body"] = [ev["mcp"]["gatewayRequest"]["body"]]      # 배열로 감싼
+    out = lam.handler(ev, None)
+    assert blocked(out)
+    assert "transformedGatewayRequest" not in out["mcp"]                             # 원본 배열이 target 으로 전달되지 않는다
+
+
+def test_batch_body_as_json_string_is_blocked(lam, aws):
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["someone-else@x.com"]}])
+    ev = jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={"q": "x"})
+    ev["mcp"]["gatewayRequest"]["body"] = json.dumps([ev["mcp"]["gatewayRequest"]["body"]])
+    assert blocked(lam.handler(ev, None))
+
+
+def test_uppercase_host_still_requires_runtime_approval(lam, aws):
+    """Host 는 DNS 규칙 상 대소문자 무관이므로, 대문자 Host 가 승인 검사를 건너뛰게 해서는 안 된다."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["someone-else@x.com"]}])
+    upper_host = f"{GW_ID.upper()}.gateway.bedrock-agentcore.us-east-1.amazonaws.com"
+    out = lam.handler(jreq(jwt(), method="tools/call", name="hr-advisor___sql",
+                           host=upper_host, arguments={"q": "x"}), None)
+    assert blocked(out)
+
+
+def test_uppercase_tool_target_still_requires_runtime_approval(lam, aws):
+    """tool 이름의 target 접두어를 대문자로 써서 승인 검사를 건너뛰게 해서는 안 된다."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["someone-else@x.com"]}])
+    out = lam.handler(jreq(jwt(), method="tools/call", name="HR-ADVISOR___sql", arguments={"q": "x"}), None)
+    assert blocked(out)
+
+
+def test_unknown_method_is_blocked_for_jwt_callers(lam, aws):
+    """알려지지 않은 RPC 메서드는 JWT 사용자에게는 사전에 거절된다(fail-closed)."""
+    aws(approved=[])
+    assert blocked(lam.handler(jreq(jwt(), method="evil/method"), None))
+
+
+def test_unknown_gateway_is_blocked(lam, aws):
+    """포털이 모르는 gateway 로 온 요청은 (비록 JWT 가 유효해도) 거절된다."""
+    aws(approved=[])
+    other = "gw-other-us-east-1-xxxxx.gateway.bedrock-agentcore.us-east-1.amazonaws.com"
+    assert blocked(lam.handler(jreq(jwt(), method="tools/call", name="knowledge-mcp___search",
+                                     host=other, arguments={}), None))
+
+
+def test_tools_list_response_for_batch_request_is_filtered_empty(lam, aws):
+    """배치 배열 요청에 따른 tools/list 응답은 안전하게 빈 목록으로 필터된다."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": ["other@x.com"]}])
+    tools = [_tool("knowledge-mcp___search"), _tool("hr-advisor___sql")]
+    ev = jlist_resp(jwt(), tools)
+    ev["mcp"]["gatewayRequest"]["body"] = [ev["mcp"]["gatewayRequest"]["body"]]
+    out = lam.handler(ev, None)["mcp"]["transformedGatewayResponse"]["body"]
+    assert out["result"]["tools"] == []
+
+
+def test_valid_single_object_tools_call_to_approved_runtime_still_forwards(lam, aws):
+    """정상 입력(단일 JSON 객체·소문자 Host·승인된 사용자)은 이전과 같이 target 으로 전달된다."""
+    aws(approved=[], runtimes=[{"name": "hr_advisor", "approved": [EMAIL]}])
+    ev = jreq(jwt(), method="tools/call", name="hr-advisor___sql", arguments={"q": "x"})
+    out = lam.handler(ev, None)
+    assert "transformedGatewayRequest" in out["mcp"]
+    assert out["mcp"]["transformedGatewayRequest"]["body"] == ev["mcp"]["gatewayRequest"]["body"]

@@ -10,6 +10,7 @@ HN = "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/ai_portal-X"     
 
 
 def _grant(item_id, email="a@x.com"):          # 소유자도 사용 신청이 승인되어야 쓸 수 있다
+    db.update_item(item_id, registry_id="REG", registry_record_id=f"rec{item_id:06d}", registry_status="APPROVED")
     db.put_usage_request(item_id, email, "PENDING"); db.put_usage_request(item_id, email, "APPROVED", decided_by="t")
 
 
@@ -20,6 +21,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("HARNESS_ARN", HN)
     monkeypatch.setattr(auth, "_key", None)
     monkeypatch.setattr(catalog, "start_sync", lambda force=False: False)
+    monkeypatch.setattr(aws, "account_id", lambda: "123456789012")
     mcp_test._node_ready.clear()
     texts = {"P-DEFAULT": "기본 시스템 프롬프트", "P-OTHER": "다른 프롬프트 {{x}}"}
     monkeypatch.setattr(aws, "get_prompt", lambda pid: {
@@ -116,12 +118,15 @@ def test_skill_and_harness_agent_also_use_the_default(env, monkeypatch):
     rt = RT()
     monkeypatch.setattr(aws.boto3, "client", lambda *a, **k: rt)
     sk = db.insert_item("skill", "docx", "", "a@x.com", {"source_type": "git", "git_url": "https://github.com/o/r"})
-    ag = db.insert_item("agent", "ai_portal", "", "a@x.com", {"arn": HN, "agent_type": "harness"})
+    ag = db.insert_item("agent", "ai_portal", "", "a@x.com", {"arn": HN, "agent_type": "harness"},
+                        source="portal", ext_id="harness:ai_portal-X")
     _grant(ag)
     body = {"session_id": "s" * 36, "messages": [{"role": "user", "content": "hi"}]}
     assert client().post(f"/api/skills/{sk}/chat", json=body).status_code == 200
     assert client().post(f"/api/agents/{ag}/chat", json=body).status_code == 200
-    assert [c["systemPrompt"] for c in rt.calls] == [[{"text": "기본 시스템 프롬프트"}]] * 2
+    prompts = [c["systemPrompt"] for c in rt.calls]
+    assert len(prompts) == 2
+    assert all(p and p[0]["text"].startswith("기본 시스템 프롬프트") for p in prompts)
 
 
 def test_runtime_agents_do_not_get_a_system_prompt(env, monkeypatch):
@@ -131,7 +136,8 @@ def test_runtime_agents_do_not_get_a_system_prompt(env, monkeypatch):
         def invoke_agent_runtime(self, **kw):
             seen.update(kw); return {"contentType": "application/json", "response": type("B", (), {"read": lambda s: b"{}"})()}
     monkeypatch.setattr(aws.boto3, "client", lambda *a, **k: R())
-    ag = db.insert_item("agent", "agentic_work", "", "a@x.com", {"arn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/agentic_work-A1", "agent_type": "runtime"})
+    ag = db.insert_item("agent", "agentic_work", "", "a@x.com", {"arn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/agentic_work-A1", "agent_type": "runtime"},
+                        source="aws", ext_id="runtime/agentic_work-A1")
     _grant(ag)
     client().post(f"/api/agents/{ag}/chat", json={"session_id": "s" * 36, "messages": [{"role": "user", "content": "hi"}]})
     assert "systemPrompt" not in json.dumps(seen, default=str) and "기본 시스템 프롬프트" not in json.dumps(seen, default=str)

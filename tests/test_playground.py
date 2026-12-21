@@ -17,6 +17,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PORTAL_DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setattr(auth, "_key", None)
     monkeypatch.setattr(catalog, "start_sync", lambda force=False: False)
+    monkeypatch.setattr(aws, "account_id", lambda: "123456789012")
 
 
 def client(email="a@x.com"):
@@ -25,9 +26,17 @@ def client(email="a@x.com"):
     return c
 
 
-def agent(arn, name, auth_="IAM", owner="a@x.com", approved=True, who="a@x.com", t="runtime", **extra):
-    iid = db.insert_item("agent", name, "d", owner, {"agent_type": t, "arn": arn, "auth": auth_, "status": "READY", **extra})
+def agent(arn, name, auth_="IAM", owner="a@x.com", approved=True, who="a@x.com", t="runtime", canonical=True, **extra):
+    data = {"agent_type": t, "arn": arn, "auth": auth_, "status": "READY", **extra}
+    if not canonical:
+        iid = db.insert_item("agent", name, "d", owner, data)
+    elif t == "harness":
+        iid = db.insert_item("agent", name, "d", owner, data, source="portal",
+                             ext_id="harness:" + arn.split("/")[-1] + ":" + name)
+    else:
+        iid = db.insert_item("agent", name, "d", owner, data, source="aws", ext_id=arn + ":" + name)
     if approved:
+        db.update_item(iid, registry_id="REG", registry_record_id=f"recAg{iid:06d}", registry_status="APPROVED")
         db.put_usage_request(iid, who, "PENDING"); db.put_usage_request(iid, who, "APPROVED", decided_by="t")
     return iid
 
@@ -38,7 +47,7 @@ def events(r):
 
 def fake_harness(monkeypatch, evs, seen=None):
     monkeypatch.setattr(aws, "get_harness", lambda hid: {"status": "READY"})
-    def f(arn, history, user, session, system=None, bearer=None):
+    def f(arn, history, user, session, system=None, bearer=None, tools=None, skills=None):
         if seen is not None: seen.update(system=system, arn=arn, history=history, session=session)
         return iter(evs)
     monkeypatch.setattr(agent_test, "_harness_events", f)
@@ -125,7 +134,10 @@ def test_chat_streams_saves_the_turn_and_titles_the_task(env, monkeypatch):
     evs = events(r)
     assert evs[-1] == {"done": True} and r.headers["content-type"].startswith("text/event-stream")
     assert {"tool_start": "search", "i": 0} in evs and any(e.get("tool_call") == "search" for e in evs)
-    assert seen["system"] is None and "called" not in seen and seen["arn"] == HN          # agent 자체 prompt 를 그대로 쓴다
+    # Playground 는 포털 기본 prompt(harness_system_prompt)를 쓰지 않는다. harness 호출에는 actor_id 만 붙는다.
+    assert "called" not in seen and seen["arn"] == HN
+    assert "PORTAL" not in str(seen["system"])
+    assert seen["system"] and "actor_id" in seen["system"][0]["text"]
     got = c.get(f"{P}/agents/{iid}/tasks/{t['id']}").json()
     assert got["title"] == "서울 날씨는?"                                                  # 첫 질문이 제목
     u, a = got["messages"]
@@ -216,7 +228,7 @@ def test_a_turn_stopped_midway_is_still_saved_and_the_agent_stream_is_closed(env
     """«중지» 는 클라이언트가 연결을 끊는 것이다. 이때도 받은 만큼 저장되어야 하고(응답 제너레이터의 finally 에 의존하면 사라진다), agent 스트림도 닫혀야 한다."""
     import threading, time
     closed = threading.Event()
-    def slow(arn, history, user, session, system=None, bearer=None):
+    def slow(arn, history, user, session, system=None, bearer=None, tools=None, skills=None):
         try:
             for w in "abcdef":
                 yield {"t": w}; time.sleep(0.15)
@@ -226,10 +238,25 @@ def test_a_turn_stopped_midway_is_still_saved_and_the_agent_stream_is_closed(env
     monkeypatch.setattr(agent_test, "_harness_events", slow)
     iid = agent(HN, "h", t="harness"); c = client()
     t = c.post(f"{P}/agents/{iid}/tasks").json()
-    with c.stream("POST", f"{P}/agents/{iid}/tasks/{t['id']}/chat", json={"content": "중단"}) as r:
-        it = r.iter_lines(); next(it); next(it)                  # 첫 조각만 받고
-    # with 를 빠져나오면 연결이 닫힌다 (= 사용자가 중지)
-    assert closed.wait(5), "agent stream was not closed after the client left"
+    # TestClient/ASGITransport 는 응답이 끝날 때까지 disconnect 를 보내지 않는다. 실제 TCP 연결을 끊어 중지를 재현한다.
+    import socket, httpx, uvicorn
+    sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+    uv = uvicorn.Server(uvicorn.Config(server.app, host="127.0.0.1", port=port, log_level="warning", lifespan="off"))
+    th = threading.Thread(target=uv.run, daemon=True); th.start()
+    ready = time.time() + 5
+    while not uv.started and time.time() < ready:
+        time.sleep(0.05)
+    assert uv.started, "test server did not start"
+    try:
+        cookie = auth.make_session("a@x.com", "N", "")
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", cookies={auth.COOKIE_NAME: cookie}, timeout=10) as hc:
+            with hc.stream("POST", f"{P}/agents/{iid}/tasks/{t['id']}/chat", json={"content": "중단"}) as r:
+                it = r.iter_lines(); next(it); next(it)          # 첫 조각만 받고
+        # with 를 빠져나오면 연결이 닫힌다 (= 사용자가 중지)
+        assert closed.wait(5), "agent stream was not closed after the client left"
+    finally:
+        uv.should_exit = True
+        th.join(5)
     deadline = time.time() + 5
     while time.time() < deadline:
         msgs = c.get(f"{P}/agents/{iid}/tasks/{t['id']}").json()["messages"]

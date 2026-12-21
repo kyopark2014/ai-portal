@@ -14,6 +14,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PORTAL_DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setattr(auth, "_key", None)
     monkeypatch.setattr(catalog, "start_sync", lambda force=False: False)
+    monkeypatch.setattr(aws, "account_id", lambda: "123456789012")
 
 
 def client():
@@ -23,7 +24,11 @@ def client():
 
 
 def item(arn, status, agent_type="harness"):
-    return db.insert_item("agent", "ag", "", "a@x.com", {"agent_type": agent_type, "arn": arn, "status": status})
+    if agent_type == "harness":
+        return db.insert_item("agent", "ag", "", "a@x.com", {"agent_type": agent_type, "arn": arn, "status": status},
+                              source="portal", ext_id="harness:" + arn.split("/")[-1])
+    return db.insert_item("agent", "ag", "", "a@x.com", {"agent_type": agent_type, "arn": arn, "status": status},
+                          source="aws", ext_id=arn)
 
 
 def calls(monkeypatch, harness="READY", runtime="READY"):

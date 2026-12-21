@@ -54,16 +54,64 @@ def _region_of(arn: str) -> str:
     return arn.split(":")[3]
 
 
-def target_of(item: dict) -> tuple[str, str]:
-    """agent 항목 → (종류, ARN). 테스트할 수 없으면 사유와 함께 422."""
+def _is_canonical_agent(it: dict) -> bool:
+    """ARN 이 이 포털에서 만들어졌거나(create_harness 로 ext_id='harness:…'), AWS 에서 동기화된(source='aws') 항목인가.
+    둘 다 아니면 사용자가 임의로 등록한 ARN 이라 그대로 믿을 수 없다(다른 소유자의 하네스·관리자 전용 runtime·다른 계정 runtime)."""
+    if (it.get("source") or "") == "aws":
+        return True
+    ext = it.get("ext_id") or ""
+    return (it.get("source") or "") == "portal" and ext.startswith("harness:")
+
+
+def _canonical_agent_for(arn: str) -> dict | None:
+    """같은 ARN 을 가리키는 canonical agent 항목(동기화된 것 또는 포털이 만든 harness)을 찾는다.
+    없으면 None. 여러 개면 가장 먼저 찾은 것을 쓴다(동일 ARN 은 ext_id 유니크·sync 로 유일해야 한다)."""
+    for other in db.list_items("agent"):
+        if ((other.get("data") or {}).get("arn") or "") == arn and _is_canonical_agent(other):
+            return other
+    return None
+
+
+def _assert_arn_usable(it: dict, arn: str, user: auth.User | None) -> None:
+    """user 가 이 ARN 을 테스트해도 되는지 확인한다(ARN 을 호출 대상 자원으로 믿기 전에).
+
+    - canonical 항목(source='aws' 또는 포털이 create_harness 로 만든 것) 이면 허용한다. 사용·가시성 검사는 호출자
+      쪽(visible_item·require_test·playground usable_agent)에서 이미 했다.
+    - 그 외(사용자가 등록한 custom/clone) 이면 같은 ARN 을 가리키는 canonical 형제 항목이 있어야 하고, 호출자는
+      그 형제를 쓸 수 있어야 한다(소유자이거나 Registry APPROVED + 사용 승인).
+    """
+    if _is_canonical_agent(it):
+        return
+    sib = _canonical_agent_for(arn)
+    if sib is None:
+        raise HTTPException(403, "이 ARN 은 포털이 관리하는 agent 가 아닙니다. 등록된 agent 항목으로만 테스트할 수 있습니다")
+    if user is None:
+        return                                         # 호출자 없는 경로에서는 canonical 형제가 있는 것만으로 통과
+    is_admin = user.role == "admin"
+    if not db.is_visible(sib, user.email, is_admin):
+        raise HTTPException(403, "이 ARN 을 테스트하려면 원본 agent 항목을 먼저 Registry 에 등록해야 합니다")
+    owner_or_admin = is_admin or (sib.get("owner") == user.email)
+    if not owner_or_admin and not usage.can_use(sib, user) and not usage.test_without_approval(sib):
+        raise HTTPException(403, "이 ARN 을 테스트하려면 원본 agent 항목의 사용 승인을 받아야 합니다")
+
+
+def target_of(item: dict, user: auth.User | None = None) -> tuple[str, str]:
+    """agent 항목 → (종류, ARN). 테스트할 수 없으면 사유와 함께 422/403.
+
+    user 가 주어지면 ARN 이 호출자에게 실제로 허용되는지도 함께 검사한다. 호출 경로는 모두 user 를 넘긴다;
+    목록 필터(playground) 같은 호출자-무관 경로에서는 canonical 여부만 본다."""
     d = item["data"]
     arn = d.get("arn", "")
     if not arn or not _ARN.match(arn):
         raise HTTPException(422, "호출할 수 있는 ARN 이 없는 agent 입니다 (AgentCore harness/runtime 만 테스트할 수 있습니다)")
-    if arn.split(":")[5].startswith("runtime/harness_"):
+    parts = arn.split(":")
+    if parts[4] != aws.account_id():                     # 다른 계정의 ARN 은 신뢰할 수 없다(mcpApp 등도 그대로 중계된다)
+        raise HTTPException(422, "다른 AWS 계정의 ARN 은 호출할 수 없습니다")
+    if parts[5].startswith("runtime/harness_"):
         raise HTTPException(422, "harness 가 관리하는 내부 runtime 은 직접 호출할 수 없습니다. harness 항목으로 테스트하세요")
     if d.get("agent_type") == "runtime" and (d.get("protocol") or "").upper() == "MCP":
         raise HTTPException(422, "MCP 프로토콜 runtime 은 대화형 agent 가 아니라 MCP 서버입니다. MCP 탭에서 테스트하세요")
+    _assert_arn_usable(item, arn, user)
     return ("harness" if ":harness/" in arn else "runtime"), arn
 
 
@@ -193,7 +241,7 @@ def agent_events(it: dict, history: list[dict], session_id: str, user: auth.User
     호출 권한 검사는 호출한 쪽에서 끝낸 뒤 부른다. 준비 상태 검사처럼 시작 전에 알 수 있는 오류는 HTTPException 으로 **바로** 던진다
     (스트림이 시작되기 전이라 HTTP 상태로 알려진다). with_system=False(Playground) 여도 harness bake prompt 에
     actor_id·ARTIFACTS_DIR 을 붙여 systemPrompt 로 넘긴다(harness-work 와 동일)."""
-    kind, arn = target_of(it)
+    kind, arn = target_of(it, user)
     data = it["data"] or {}
     mcp_ids = list(data.get("mcp_ids") or [])
     skill_ids = list(data.get("skill_ids") or [])

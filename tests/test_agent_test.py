@@ -15,6 +15,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("PORTAL_DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setattr(auth, "_key", None)
     monkeypatch.setattr(catalog, "start_sync", lambda force=False: False)
+    monkeypatch.setattr(aws, "account_id", lambda: "123456789012")
 
 
 def client(email="a@x.com"):
@@ -23,8 +24,18 @@ def client(email="a@x.com"):
     return c
 
 
-def agent(data, name="ag", grant=True):
-    iid = db.insert_item("agent", name, "", "a@x.com", data)
+def agent(data, name="ag", grant=True, canonical=True):
+    """기본으로는 canonical 항목으로 넣는다(호출 권한 흐름을 가지는 일반 테스트용). harness 는 ext_id='harness:…'(포털 생성),
+    runtime/기타는 source='aws' 수준으로 넣는다. canonical=False 는 사용자가 직접 등록한 clone 을 모사한다."""
+    arn = (data.get("arn") or "")
+    if canonical and arn:
+        if ":harness/" in arn:
+            ext_id = "harness:" + arn.split("/")[-1] + ":" + name
+            iid = db.insert_item("agent", name, "", "a@x.com", data, source="portal", ext_id=ext_id)
+        else:
+            iid = db.insert_item("agent", name, "", "a@x.com", data, source="aws", ext_id=arn + ":" + name)
+    else:
+        iid = db.insert_item("agent", name, "", "a@x.com", data)
     if grant:                                           # Registry 등록 + 사용 승인(JWT Agent 등)
         db.update_item(iid, registry_id="REG", registry_record_id=f"recAg{iid:06d}", registry_status="APPROVED")
         db.put_usage_request(iid, "a@x.com", "PENDING"); db.put_usage_request(iid, "a@x.com", "APPROVED", decided_by="t")
@@ -40,13 +51,15 @@ def events(r):
 
 def test_target_selection_and_refusals(env):
     from fastapi import HTTPException
-    assert agent_test.target_of({"data": {"arn": RT, "agent_type": "runtime", "protocol": "HTTP"}}) == ("runtime", RT)
-    assert agent_test.target_of({"data": {"arn": HN, "agent_type": "harness"}}) == ("harness", HN)
+    rt_it = {"source": "aws", "ext_id": RT, "data": {"arn": RT, "agent_type": "runtime", "protocol": "HTTP"}}
+    hn_it = {"source": "portal", "ext_id": "harness:ai_portal-XyZ789", "data": {"arn": HN, "agent_type": "harness"}}
+    assert agent_test.target_of(rt_it) == ("runtime", RT)
+    assert agent_test.target_of(hn_it) == ("harness", HN)
     for data in ({}, {"arn": "not-an-arn"}, {"arn": "arn:aws:s3:::bucket"},
                  {"arn": RT, "agent_type": "runtime", "protocol": "MCP"},
                  {"arn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/harness_ai_portal-R1"}):
         with pytest.raises(HTTPException) as e:
-            agent_test.target_of({"data": data})
+            agent_test.target_of({"source": "aws", "ext_id": data.get("arn", ""), "data": data})
         assert e.value.status_code == 422
 
 
@@ -271,3 +284,45 @@ def test_iam_agent_chat_needs_no_usage_approval_but_jwt_does(env, monkeypatch):
     assert client("b@x.com").post(f"/api/agents/{iam}/chat", json=BODY).status_code == 404   # 남의 미등록 항목은 여전히 안 보인다
     jwt = agent({"arn": HN, "agent_type": "harness", "auth": "JWT"}, grant=False)
     assert client("a@x.com").post(f"/api/agents/{jwt}/chat", json=BODY).status_code == 403   # JWT 는 승인 뒤에만
+
+
+def test_user_registered_arn_without_canonical_sibling_is_rejected(env, monkeypatch):
+    """CWE-639: 사용자가 자기 것이 아닌 하네스/런타임 ARN 을 가리키는 clone 항목을 만들어 호출해도
+    target_of 가 canonical 형제(동기화 또는 포털이 만든 harness)가 없으면 403 으로 막는다."""
+    class RTc:
+        def invoke_agent_runtime(self, **kw): raise AssertionError("must not invoke")
+        def invoke_harness(self, **kw): raise AssertionError("must not invoke")
+    monkeypatch.setattr(aws.boto3, "client", lambda *a, **k: RTc())
+    monkeypatch.setattr(aws, "get_harness", lambda hid: {"status": "READY"})
+    # 피해자의 private harness ARN 을 가리키는 clone (ext_id 없음, source='portal')
+    clone = db.insert_item("agent", "clone", "", "a@x.com", {"arn": HN, "agent_type": "harness"})
+    r = client("a@x.com").post(f"/api/agents/{clone}/chat", json=BODY)
+    assert r.status_code == 403 and "ARN" in (r.json()["detail"] or "")
+    # 다른 계정 ARN 도 account_id pin 으로 거절된다
+    other_acct = db.insert_item("agent", "xacct", "", "a@x.com", {
+        "arn": "arn:aws:bedrock-agentcore:us-west-2:999999999999:harness/evil-A1", "agent_type": "harness"})
+    r = client("a@x.com").post(f"/api/agents/{other_acct}/chat", json=BODY)
+    assert r.status_code == 422
+
+
+def test_clone_pointing_at_approved_sibling_is_allowed(env, monkeypatch):
+    """ARN 이 승인된 canonical 형제를 가리키면 clone 도 호출을 허용한다(소유자·승인된 사용자 모두)."""
+    class RTc:
+        def invoke_agent_runtime(self, **kw): return {"contentType": "application/json",
+                                                      "response": type("B", (), {"read": lambda s: b'{"result": {"messages": [{"content": "ok"}]}}'})()}
+    monkeypatch.setattr(aws.boto3, "client", lambda *a, **k: RTc())
+    # canonical 동기화 항목(소유자='aws', source='aws', 등록·사용 승인)
+    sib = agent({"arn": RT, "agent_type": "runtime", "auth": "IAM"}, name="sync-rt", grant=True)
+    db.update_item(sib, owner="aws")
+    # 같은 ARN 을 가리키는 사용자 clone
+    clone = db.insert_item("agent", "clone-rt", "", "a@x.com", {"arn": RT, "agent_type": "runtime"})
+    r = client("a@x.com").post(f"/api/agents/{clone}/chat", json=BODY)
+    assert r.status_code == 200, r.text
+
+
+def test_create_agent_rejects_dangling_arn(env):
+    """POST /api/agents 로 canonical 형제가 없는 ARN 을 심을 수 없다(심기 단계에서 403)."""
+    r = client("a@x.com").post("/api/agents", json={
+        "name": "attack", "agent_type": "harness",
+        "arn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/victim-ZZZZ"})
+    assert r.status_code == 403

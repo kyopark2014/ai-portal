@@ -776,7 +776,11 @@ def create_agent(body: AgentIn, user: auth.User = Depends(auth.current_user)):
     if body.invoke_url:
         _check_url(body.invoke_url, "invoke_url")
     _ensure_name_free(body.name)
-    iid = db.insert_item("agent", body.name, body.description, user.email, body.model_dump(exclude={"name", "description"}))
+    data = body.model_dump(exclude={"name", "description"})
+    if data.get("arn"):                                   # ARN 이 들어오면 target_of 와 같은 규칙으로 호출·권한을 검사한다
+        from . import agent_test                         # noqa: PLC0415 — 순환 임포트 회피
+        agent_test.target_of({"data": data, "source": "portal", "ext_id": None, "owner": user.email}, user)
+    iid = db.insert_item("agent", body.name, body.description, user.email, data)
     if body.description.strip():
         db.update_item(iid, desc_edited=1)
     return _created(iid, user)

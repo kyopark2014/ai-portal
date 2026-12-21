@@ -11,6 +11,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setenv("SESSION_SIGNING_KEY", "k"); monkeypatch.setenv("PORTAL_DB_PATH", str(tmp_path / "t.db"))
     monkeypatch.setenv("ADMIN_EMAILS", ADMIN); monkeypatch.setenv("REGISTRY_ID", "REG"); monkeypatch.setenv("HARNESS_ARN", "arn:aws:bedrock-agentcore:us-west-2:1:harness/h")
     monkeypatch.setattr(auth, "_key", None); monkeypatch.setattr(catalog, "start_sync", lambda force=False: False)
+    monkeypatch.setattr(aws, "account_id", lambda: "123456789012")
     admins.reset_cache(); policy.reset_cache()
 
 
@@ -264,7 +265,9 @@ def test_approved_users_are_hidden_from_non_admins(env):
 
 
 def agent(status="APPROVED", rec="agrec12345", owner=OWNER):
-    i = db.insert_item("agent", "ag", "", owner, {"agent_type": "harness", "arn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/ai_portal-XyZ789"})
+    arn = "arn:aws:bedrock-agentcore:us-west-2:123456789012:harness/ai_portal-XyZ789"
+    i = db.insert_item("agent", "ag", "", owner, {"agent_type": "harness", "arn": arn},
+                       source="portal", ext_id="harness:ai_portal-XyZ789")
     db.update_item(i, registry_id="REG", registry_record_id=rec, registry_status=status); return i
 
 
