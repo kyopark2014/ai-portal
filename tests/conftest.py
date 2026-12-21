@@ -28,6 +28,21 @@ def _isolate_ssm(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _mcp_test_dns(monkeypatch):
+    """MCP 등록 테스트의 가짜 host 는 공인 IP 로 보고, 실제로 해석되는 이름은 그대로 검사한다."""
+    from application import catalog
+    real = catalog._lookup_host_ips
+
+    def lookup(host: str) -> list[str]:
+        try:
+            return real(host)
+        except OSError:
+            return ["8.8.8.8"]
+
+    monkeypatch.setattr(catalog, "_lookup_host_ips", lookup)
+
+
+@pytest.fixture(autouse=True)
 def _no_real_cognito(monkeypatch):
     """테스트는 실제 Cognito 를 절대 부르지 않는다(풀이 설정돼 있지 않은 것으로 본다). Cognito 테스트는 moto 로 따로 한다."""
     for k in ("COGNITO_USER_POOL_ID", "COGNITO_CLIENT_ID"):

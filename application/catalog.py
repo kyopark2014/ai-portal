@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import json
 import logging
 import os
 import re
+import socket
 import zipfile
 from pathlib import Path
 import threading
 import time
 from typing import Any, Literal, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -160,6 +162,117 @@ def _check_url(u: str, field: str) -> None:
     p = urlparse(u)
     if p.scheme not in ("http", "https") or not p.netloc:
         raise HTTPException(422, f"{field}: http(s) URL 이어야 합니다")
+
+
+# Hop-by-hop / routing headers a caller must not set on the portal's outbound MCP probe.
+_BLOCKED_MCP_HEADERS = frozenset({
+    "host", "content-length", "transfer-encoding", "connection", "keep-alive",
+    "proxy-connection", "proxy-authorization", "proxy-authenticate", "te", "trailer", "upgrade",
+})
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _is_public_ip(value: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True only for globally reachable unicast addresses."""
+    ip = value if isinstance(value, (ipaddress.IPv4Address, ipaddress.IPv6Address)) else ipaddress.ip_address(value)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 4 and ip in _CGNAT:
+        return False
+    return not (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+        or ip.is_reserved or ip.is_unspecified
+    )
+
+
+def _lookup_host_ips(host: str) -> list[str]:
+    """Resolve host to unique address strings. Tests may replace this."""
+    out: list[str] = []
+    for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+        addr = info[4][0]
+        if addr not in out:
+            out.append(addr)
+    return out
+
+
+def _public_endpoint_target(url: str) -> tuple[str, str, str]:
+    """Validate an MCP endpoint and pin it to a vetted public IP.
+
+    Returns (pinned_url, host_header, sni_hostname). Rejects credentials in the
+    URL, localhost names, and any resolution that includes a non-public address
+    so DNS rebinding cannot land on loopback/link-local/private ranges.
+    """
+    _check_url(url, "endpoint")
+    parsed = urlparse(url)
+    if parsed.username or parsed.password:
+        raise HTTPException(422, "endpoint: 사용자 정보가 포함된 URL 은 사용할 수 없습니다")
+    host = parsed.hostname
+    if not host:
+        raise HTTPException(422, "endpoint: host 가 없습니다")
+    host_l = host.rstrip(".").lower()
+    if host_l == "localhost" or host_l.endswith(".localhost"):
+        raise HTTPException(422, "endpoint: 내부망 주소는 사용할 수 없습니다")
+    try:
+        ips = [str(ipaddress.ip_address(host))]
+    except ValueError:
+        try:
+            ips = _lookup_host_ips(host)
+        except OSError:
+            raise HTTPException(422, "endpoint: host 를 확인할 수 없습니다") from None
+    if not ips:
+        raise HTTPException(422, "endpoint: host 를 확인할 수 없습니다")
+    public: list[str] = []
+    for raw in ips:
+        addr = raw.split("%", 1)[0]
+        try:
+            ok = _is_public_ip(addr)
+        except ValueError:
+            ok = False
+        if not ok:
+            raise HTTPException(422, "endpoint: 내부망 주소는 사용할 수 없습니다")
+        public.append(addr)
+    ip = public[0]
+    pinned_host = f"[{ip}]" if ":" in ip else ip
+    if parsed.port:
+        netloc = f"{pinned_host}:{parsed.port}"
+        host_header = f"{host}:{parsed.port}"
+    else:
+        netloc = pinned_host
+        host_header = host
+    pinned = urlunparse((parsed.scheme, netloc, parsed.path or "/", parsed.params, parsed.query, ""))
+    return pinned, host_header, host
+
+
+def _mcp_probe_headers(stored: list[dict] | None, host_header: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    for item in stored or []:
+        key = str(item.get("key") or "").strip()
+        if not key or key.lower() in _BLOCKED_MCP_HEADERS:
+            continue
+        headers[key] = str(item.get("value") or "")
+    headers["Host"] = host_header
+    return headers
+
+
+def _mcp_test_summary(resp: Any) -> str:
+    """Return a short MCP result for the UI without echoing arbitrary upstream bodies."""
+    try:
+        data = resp.json()
+    except Exception:
+        return f"non-json response ({len(getattr(resp, 'content', b'') or b'')} bytes)"
+    if not isinstance(data, dict):
+        return "unexpected JSON"
+    err = data.get("error")
+    if err is not None:
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        return f"error: {str(msg)[:200]}"
+    result = data.get("result")
+    if isinstance(result, dict) and isinstance(result.get("tools"), list):
+        names = [t.get("name") for t in result["tools"] if isinstance(t, dict) and isinstance(t.get("name"), str)]
+        shown = ", ".join(names[:50])
+        extra = "" if len(names) <= 50 else f" (+{len(names) - 50})"
+        return f"tools: {shown}{extra}" if names else "tools: (none)"
+    return "ok"
 
 
 def _mask_headers(d: dict) -> dict:
@@ -387,7 +500,10 @@ def list_mcp_gateway_targets(item_id: int, user: auth.User = Depends(auth.curren
 
 @router.post("/mcp")
 def create_mcp(body: McpIn, user: auth.User = Depends(auth.current_user)):
-    _check_url(body.endpoint, "endpoint")
+    _public_endpoint_target(body.endpoint)
+    for header in body.headers:
+        if header.key.strip().lower() in _BLOCKED_MCP_HEADERS:
+            raise HTTPException(422, f"header: {header.key} 는 지정할 수 없습니다")
     _ensure_name_free(body.name)
     # kind=custom: endpoint 직접 등록. gateway/runtime 은 AWS 동기화로만 들어온다.
     data = {"kind": "custom", "endpoint": body.endpoint, "headers": [h.model_dump() for h in body.headers],
@@ -411,20 +527,24 @@ def test_mcp(item_id: int, user: auth.User = Depends(auth.current_user)):
                                  "SigV4 서명 또는 토큰이 필요합니다")
     if not d.get("endpoint"):
         raise HTTPException(422, "endpoint 가 없습니다")
-    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-               **{h["key"]: h["value"] for h in d.get("headers", [])}}
+    pinned, host_header, sni = _public_endpoint_target(d["endpoint"])
+    headers = _mcp_probe_headers(d.get("headers"), host_header)
+    extensions = {"sni_hostname": sni} if urlparse(d["endpoint"]).scheme == "https" else None
     try:
         with httpx.Client(timeout=10, follow_redirects=False) as c:
-            r = c.post(d["endpoint"], headers=headers, json={
+            r = c.post(pinned, headers=headers, json={
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-03-26", "capabilities": {},
-                           "clientInfo": {"name": "ai-portal", "version": "1.0"}}})
+                           "clientInfo": {"name": "ai-portal", "version": "1.0"}}},
+                       extensions=extensions)
             sid = r.headers.get("mcp-session-id")
             if sid:
                 headers["mcp-session-id"] = sid
-            c.post(d["endpoint"], headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"})
-            t = c.post(d["endpoint"], headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-        return {"status": r.status_code, "tools_status": t.status_code, "body": t.text[:4000]}
+            c.post(pinned, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                   extensions=extensions)
+            t = c.post(pinned, headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                       extensions=extensions)
+        return {"status": r.status_code, "tools_status": t.status_code, "body": _mcp_test_summary(t)}
     except httpx.HTTPError as e:
         raise HTTPException(502, f"연결 실패: {type(e).__name__}")
 
