@@ -399,9 +399,13 @@ def create_harness_role() -> str:
             # MCP 테스트: harness 가 IAM(SigV4)으로 Gateway 를 호출한다. 이 계정의 Gateway 로 한정.
             {"Sid": "InvokeGateways", "Effect": "Allow", "Action": ["bedrock-agentcore:InvokeGateway"],
              "Resource": [f"arn:aws:bedrock-agentcore:*:{account_id}:gateway/*"]},
-            # Skill 테스트·doc-sharing: skill 읽기 + 산출물 업로드/presign
+            # Skill 테스트·doc-sharing: 공용 doc-sharing 과 "자기 세션" 전용 사본만 읽는다.
+            # 포털이 호출 때마다 사용자의 skill 을 skill-runs/{runtimeSessionId}/ 로 복사해 주므로(application/mcp_test.py),
+            # 이 공유 역할로는 다른 사용자의 skills/{uid}/ 를 읽을 수 없다.
             {"Sid": "ReadSkills", "Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectVersion"],
-             "Resource": [f"arn:aws:s3:::{BUCKET_NAME}/skills/*"]},
+             "Resource": [f"arn:aws:s3:::{BUCKET_NAME}/skills/*"]},     # TODO(phase 2): 동작 확인 뒤 doc-sharing 으로 좁힌다
+            {"Sid": "ReadOwnSessionSkills", "Effect": "Allow", "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+             "Resource": [f"arn:aws:s3:::{BUCKET_NAME}/skill-runs/${{aws:AgentCoreRuntimeSourceSid}}/*"]},
             {"Sid": "ShareArtifacts", "Effect": "Allow",
              "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:AbortMultipartUpload"],
              "Resource": [
@@ -1477,13 +1481,17 @@ def ensure_log_pipeline() -> Dict[str, str]:
             {"Effect": "Allow", "Resource": [bucket_arn, f"{bucket_arn}/logs/*"],
              "Action": ["s3:AbortMultipartUpload", "s3:GetBucketLocation", "s3:GetObject", "s3:ListBucket",
                         "s3:ListBucketMultipartUploads", "s3:PutObject"]}]}))
-    # 보존: logs/ 와 Athena 결과(athena-results/)만 만료한다. skills/ 는 건드리지 않는다
+    # 보존: logs/·Athena 결과(athena-results/)·세션 skill 사본(skill-runs/)만 만료한다. skills/ 는 건드리지 않는다
     rules = [
         {"ID": "expire-request-logs", "Status": "Enabled", "Filter": {"Prefix": "logs/"},
          "Expiration": {"Days": LOG_RETENTION_DAYS}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
          "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}},
         {"ID": "expire-athena-results", "Status": "Enabled", "Filter": {"Prefix": "athena-results/"},
          "Expiration": {"Days": 7}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1}},
+        # harness 호출용 세션 전용 skill 사본(임시)
+        {"ID": "expire-skill-runs", "Status": "Enabled", "Filter": {"Prefix": "skill-runs/"},
+         "Expiration": {"Days": 1}, "NoncurrentVersionExpiration": {"NoncurrentDays": 1},
+         "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 1}},
     ]
     try:
         old = s3.get_bucket_lifecycle_configuration(Bucket=BUCKET_NAME)["Rules"]
@@ -1781,6 +1789,9 @@ def create_ecs_roles(secret_arns: List[str]) -> Dict[str, str]:
             # Skill zip 업로드/삭제: skills/ 아래만 허용
             {"Sid": "SkillStorage", "Effect": "Allow", "Resource": [f"arn:aws:s3:::{BUCKET_NAME}/skills/*"],
              "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:DeleteObject", "s3:DeleteObjectVersion"]},
+            # harness 호출 직전, 사용자의 skill 을 세션 전용 경로로 복사한다(harness 역할이 skills/{uid}/ 를 직접 읽지 않게)
+            {"Sid": "SkillRunStaging", "Effect": "Allow", "Resource": [f"arn:aws:s3:::{BUCKET_NAME}/skill-runs/*"],
+             "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]},
             {"Sid": "SkillStorageList", "Effect": "Allow", "Resource": [f"arn:aws:s3:::{BUCKET_NAME}"],
              "Action": ["s3:ListBucket", "s3:ListBucketVersions"]},
             # 관리자 «로그 확인»: Athena 로 logs/ 를 조회하고 결과(athena-results/)를 읽는다. 워크그룹·DB 하나로 한정

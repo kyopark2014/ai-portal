@@ -155,7 +155,7 @@ def _harness_events(arn: str, history: list[dict], user: auth.User, session: str
     if tools is not None:
         extra["tools"] = tools
     if skills is not None:
-        extra["skills"] = skills
+        extra["skills"] = mcp_test.stage_skills_for_session(skills, session)
     if not bearer:                                  # JWT 호출의 사용자는 토큰이 정한다 (IAM 호출에서만 runtimeUserId 를 지정)
         extra["runtimeUserId"] = mcp_test.actor_id(user.email)
     r = rt.invoke_harness(harnessArn=arn, runtimeSessionId=session, actorId=mcp_test.actor_id(user.email),

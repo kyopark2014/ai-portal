@@ -279,3 +279,63 @@ def test_delete_skill_never_touches_foreign_paths(env, monkeypatch, owner, uri):
     monkeypatch.setattr(aws, "client", lambda svc: s3)
     catalog._delete_skill_object({"owner": owner, "data": {"source_type": "s3", "s3_uri": uri}})
     assert s3.deleted == []
+
+
+# ── skill 을 세션 전용 경로로 복사해 harness 에 준다 (공유 harness 역할이 skills/{uid}/ 를 직접 읽지 않게) ──
+class _FakeS3:
+    def __init__(self, keys):
+        self.keys, self.copied = keys, []
+
+    def get_paginator(self, _):
+        outer = self
+
+        class P:
+            def paginate(self, Bucket, Prefix):
+                yield {"Contents": [{"Key": k, "ETag": "e"} for k in outer.keys if k.startswith(Prefix)]}
+        return P()
+
+    def copy_object(self, Bucket, Key, CopySource):
+        self.copied.append((CopySource["Key"], Key))
+
+
+def test_stage_copies_owner_skill_into_session_prefix(monkeypatch):
+    fake = _FakeS3(["skills/a-x.com/s1/SKILL.md", "skills/a-x.com/s1/scripts/run.py", "skills/b-x.com/other/SKILL.md"])
+    monkeypatch.setattr(aws, "client", lambda svc: fake)
+    mcp_test._staged.clear()
+    out = mcp_test.stage_skills_for_session([{"s3": {"uri": "s3://bkt/skills/a-x.com/s1/"}}], "sess1")
+    assert out == [{"s3": {"uri": "s3://bkt/skill-runs/sess1/0/"}}]
+    assert sorted(fake.copied) == [("skills/a-x.com/s1/SKILL.md", "skill-runs/sess1/0/SKILL.md"),
+                                   ("skills/a-x.com/s1/scripts/run.py", "skill-runs/sess1/0/scripts/run.py")]
+
+
+def test_stage_keeps_git_and_shared_doc_sharing(monkeypatch):
+    monkeypatch.setattr(aws, "client", lambda svc: pytest.fail("S3 must not be touched"))
+    items = [{"git": {"url": "https://github.com/o/r"}}, {"s3": {"uri": "s3://bkt/skills/doc-sharing/"}}]
+    assert mcp_test.stage_skills_for_session(items, "s") == items
+
+
+def test_stage_rejects_paths_outside_skills(monkeypatch):
+    monkeypatch.setattr(aws, "client", lambda svc: _FakeS3([]))
+    with pytest.raises(HTTPException) as e:
+        mcp_test.stage_skills_for_session([{"s3": {"uri": "s3://bkt/artifacts/someone/x/"}}], "s")
+    assert e.value.status_code == 403
+
+
+def test_stage_is_skipped_when_unchanged(monkeypatch):
+    fake = _FakeS3(["skills/a-x.com/s1/SKILL.md"])
+    monkeypatch.setattr(aws, "client", lambda svc: fake)
+    mcp_test._staged.clear()
+    item = [{"s3": {"uri": "s3://bkt/skills/a-x.com/s1/"}}]
+    mcp_test.stage_skills_for_session(item, "sess")
+    mcp_test.stage_skills_for_session(item, "sess")
+    assert len(fake.copied) == 1
+    fake.keys.append("skills/a-x.com/s1/new.md")             # 내용이 바뀌면 다시 복사한다
+    mcp_test.stage_skills_for_session(item, "sess")
+    assert len(fake.copied) == 1 + 2
+
+
+def test_stage_empty_skill_folder_is_an_error(monkeypatch):
+    monkeypatch.setattr(aws, "client", lambda svc: _FakeS3([]))
+    with pytest.raises(HTTPException) as e:
+        mcp_test.stage_skills_for_session([{"s3": {"uri": "s3://bkt/skills/a-x.com/s1/"}}], "s")
+    assert e.value.status_code == 422

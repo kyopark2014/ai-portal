@@ -9,6 +9,7 @@ harness `ai_portal`(installer.py --harness-only)의 InvokeHarness 를 호출하�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -222,6 +223,58 @@ def skill_source(item: dict) -> dict:
     return {"git": git}
 
 
+# ── S3 skill 을 세션 전용 경로로 복사해 harness 에 준다 ──────────────────────────────
+# harness 실행 역할은 모든 사용자가 공유한다. 사용자의 skills/{uid}/ 를 역할이 직접 읽게 하면 harness 안의 쉘(악성 skill·프롬프트 인젝션)이
+# 다른 사용자의 비공개 skill 까지 읽을 수 있다. 그래서 호출 때마다 skill 을 skill-runs/{runtimeSessionId}/ 로 복사하고,
+# 역할은 자기 세션 경로(aws:AgentCoreRuntimeSourceSid)와 공용 doc-sharing 만 읽게 한다.
+SKILL_RUN_PREFIX = "skill-runs/"
+_PUBLIC_SKILL_PREFIX = "skills/doc-sharing/"
+_staged: dict[tuple[str, str], str] = {}        # (session, src uri) → 복사 시점의 내용 서명. 같은 대화의 반복 호출은 건너뛴다
+
+
+def _split_s3_uri(uri: str) -> tuple[str, str]:
+    bucket, _, key = uri[len("s3://"):].partition("/")
+    return bucket, key
+
+
+def stage_skills_for_session(skills: list[dict] | None, session: str) -> list[dict] | None:
+    """InvokeHarness `skills` 의 S3 항목을 skill-runs/{session}/{n}/ 로 복사한 URI 로 바꾼다. git·공용 doc-sharing 은 그대로 둔다.
+
+    호출 전에 skill_source() 가 소유자 검증을 마친 항목만 넘겨야 한다."""
+    if not skills:
+        return skills
+    out: list[dict] = []
+    s3 = None
+    for n, sk in enumerate(skills):
+        uri = (sk.get("s3") or {}).get("uri", "")
+        if not uri.startswith("s3://"):
+            out.append(sk)
+            continue
+        bucket, key = _split_s3_uri(uri)
+        key = key if key.endswith("/") else key + "/"
+        if key.startswith(_PUBLIC_SKILL_PREFIX) or not key.startswith("skills/"):
+            if not key.startswith(_PUBLIC_SKILL_PREFIX):
+                raise HTTPException(403, "허용되지 않는 S3 skill 경로입니다")
+            out.append(sk)
+            continue
+        s3 = s3 or aws.client("s3")
+        dest = f"{SKILL_RUN_PREFIX}{session}/{n}/"
+        objs: list[tuple[str, str]] = []
+        for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=key):
+            objs += [(o["Key"], f'{o["Key"]}|{o.get("ETag", "")}') for o in page.get("Contents", []) if not o["Key"].endswith("/")]
+        if not objs:
+            raise HTTPException(422, "S3 skill 폴더가 비어 있습니다")
+        sig = hashlib.sha256("\n".join(sorted(sg for _, sg in objs)).encode()).hexdigest()
+        if _staged.get((session, uri)) != sig:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(lambda o: s3.copy_object(
+                    Bucket=bucket, Key=dest + o[0][len(key):], CopySource={"Bucket": bucket, "Key": o[0]}), objs))
+            _staged[(session, uri)] = sig
+        out.append({"s3": {"uri": f"s3://{bucket}/{dest}"}})
+    return out
+
+
 class Msg(BaseModel):
     role: str = Field(pattern="^(user|assistant)$")
     content: str = Field(max_length=8000)        # 에러·중단으로 비어 버린 assistant 턴은 허용하고 아래에서 걸러낸다
@@ -299,6 +352,8 @@ def _stream_harness(arn: str, user: auth.User, session_id: str, history: list[di
             if node and session not in _node_ready:
                 yield enc({"status": "실행 환경에 Node.js 를 준비하는 중…"})     # 첫 호출에 설치로 20초 안팎 걸린다
                 ensure_node_installed(rt, arn, session)
+            if extra.get("skills"):
+                extra["skills"] = stage_skills_for_session(extra["skills"], session)
             r = rt.invoke_harness(harnessArn=arn, runtimeSessionId=session, runtimeUserId=actor_id(user.email),
                                   actorId=actor_id(user.email), messages=msgs,
                                   **({"systemPrompt": system} if system else {}), **extra)
