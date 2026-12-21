@@ -199,6 +199,10 @@ def skill_source(item: dict) -> dict:
         uri = d.get("s3_uri", "")
         if not uri.startswith("s3://"):
             raise HTTPException(422, "S3 skill 의 URI 가 올바르지 않습니다")
+        # 소유자의 skills/{uid}/ 하위 또는 항목의 s3_prefix 아래만 허용 — 다른 사용자의 비공개 skill 을 harness 로 읽지 못하게 한다
+        owner = item.get("owner") or ""
+        if not catalog.s3_uri_belongs_to_owner(uri, owner, d.get("s3_prefix") or ""):
+            raise HTTPException(403, "S3 skill URI 가 소유자의 폴더 아래에 있지 않습니다")
         return {"s3": {"uri": uri if uri.endswith("/") else uri + "/"}}
     url = (d.get("git_url") or "").strip()
     path = (d.get("subdirectory") or "").strip().strip("/")

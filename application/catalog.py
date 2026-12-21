@@ -606,6 +606,9 @@ def create_skill(body: SkillIn, user: auth.User = Depends(auth.current_user)):
     else:
         if not body.s3_uri.startswith("s3://") or len(body.s3_uri) <= 5:
             raise HTTPException(422, "s3_uri 는 s3://bucket/key 형식이어야 합니다")
+        # 관리자가 아닌 경우 자신의 skills/{uid}/ 하위만 허용 — 다른 사용자의 비공개 skill 을 가리키지 못하게 한다
+        if user.role != "admin" and not s3_uri_belongs_to_owner(body.s3_uri, user.email):
+            raise HTTPException(403, "s3_uri 는 본인의 skills/ 폴더 아래만 지정할 수 있습니다")
         label = body.s3_uri
     desc = body.description.strip() or f"{body.source_type.upper()} skill: {label}"  # 기본값: git/s3 정보
     data = body.model_dump(exclude={"name", "description"}) | {"source_label": label}
@@ -626,6 +629,36 @@ def storage_bucket() -> str:
 def skill_prefix(email: str, name: str) -> str:
     uid = re.sub(r"[^A-Za-z0-9._@+-]", "_", email)
     return f"skills/{uid}/{aws.skill_slug(name)}/"
+
+
+def _owner_user_prefix(email: str) -> str:
+    """소유자의 skills/{uid}/ 프리픽스. {uid} 는 skill_prefix 와 같은 사나이제이션 규칙을 따른다."""
+    uid = re.sub(r"[^A-Za-z0-9._@+-]", "_", email)
+    return f"skills/{uid}/"
+
+
+def s3_uri_belongs_to_owner(uri: str, owner_email: str, recorded_prefix: str = "") -> bool:
+    """S3 skill URI 가 owner 사용자의 프리픽스(storage_bucket/skills/{uid}/...) 또는 항목에 기록된 s3_prefix 아래에 있는지 검사한다.
+
+    버킷은 반드시 포털 storage_bucket 이어야 하고, 경로는 owner 이메일 사나이제이션과 일치하는 skills/{uid}/ 하위여야 한다.
+    `recorded_prefix` 가 설정되어 있으면 같은 버킷 아래에서 그 프리픽스 이하만 허용한다.
+    """
+    if not uri.startswith("s3://") or len(uri) <= 5:
+        return False
+    rest = uri[5:]
+    if "/" not in rest:
+        return False
+    bucket, _, key = rest.partition("/")
+    if not bucket or bucket != storage_bucket():
+        return False
+    key_with_slash = key if key.endswith("/") else key + "/"
+    if recorded_prefix:
+        rp = recorded_prefix.lstrip("/")
+        rp = rp if rp.endswith("/") else rp + "/"
+        if key_with_slash.startswith(rp):
+            return True
+    owner_pref = _owner_user_prefix(owner_email)
+    return key_with_slash.startswith(owner_pref) and len(key_with_slash) > len(owner_pref)
 
 
 MAX_UNZIPPED = 200 * 1024 * 1024
@@ -755,6 +788,33 @@ _sync_state: dict[str, Any] = {"running": False, "last": None, "error": "", "add
 SYNC_MIN_INTERVAL = 300
 
 
+def _target_slug(name: str) -> str:
+    """runtime 이름 → Gateway target 이름(인터셉터와 같은 규칙). 비교 전용."""
+    return re.sub(r"[^A-Za-z0-9]+", "-", name or "").strip("-")[:100]
+
+
+def _jwt_gateway_targets() -> dict[str, str]:
+    """CUSTOM_JWT Gateway 에 붙은 target slug → gatewayId. 조회 실패는 빈 맵(기존 동작 유지)."""
+    out: dict[str, str] = {}
+    for reg in aws.gateway_regions():
+        try:
+            gws = aws.list_gateways(reg)
+        except (ClientError, BotoCoreError):
+            continue
+        for g in gws:
+            if g.get("authorizerType") != "CUSTOM_JWT" or not g.get("gatewayId"):
+                continue
+            try:
+                names = aws.list_gateway_target_names(g["gatewayId"], reg)
+            except (ClientError, BotoCoreError):
+                continue
+            for n in names:
+                slug = _target_slug(n)
+                if slug:
+                    out.setdefault(slug, g["gatewayId"])
+    return out
+
+
 def sync_all() -> dict[str, int]:
     added = {"prompt": 0, "agent": 0}
     seen_p: set[str] = set()
@@ -791,6 +851,9 @@ def sync_all() -> dict[str, int]:
     except (ClientError, BotoCoreError) as e:
         log.warning("list_harnesses failed: %s", e)
         seen_a = {i["ext_id"] for i in db.list_items("agent") if i["ext_id"] and i["ext_id"].startswith("harness:")}
+    # JWT Gateway target -> gateway_id. runtime 가 이 쪽에 붙으면 첫 동기화 때 승인 필요로 두어 인터셉터가 approved_users 를 강제하게 한다.
+    jwt_targets: dict[str, str] = _jwt_gateway_targets()
+    existing_mcp_ext = {i["ext_id"] for i in db.list_items("mcp") if i["ext_id"]}
     try:
         for r in aws.list_runtimes():
             # harness 가 만든 내부 runtime("harness_<harnessName>-…")은 harness 항목과 중복이고 직접 호출할 수 없다
@@ -804,7 +867,13 @@ def sync_all() -> dict[str, int]:
                 mdata = {"kind": "runtime", "arn": arn, "endpoint": aws.runtime_mcp_url(arn), "status": r.get("status", ""),
                          "version": r.get("agentRuntimeVersion", ""), "region": arn.split(":")[3] if arn.count(":") > 3 else "",
                          "headers": [], **info}
-                if db.upsert_synced("mcp", rid, r.get("agentRuntimeName", r["agentRuntimeId"]), r.get("description", ""), mdata):
+                rname = r.get("agentRuntimeName", r["agentRuntimeId"])
+                if rid not in existing_mcp_ext:
+                    gid = jwt_targets.get(_target_slug(rname))
+                    if gid:                                     # 기본 안전: JWT Gateway target 은 승인 필요로 넣는다
+                        mdata["approval_required"] = True
+                        mdata["approval_gateway_id"] = gid
+                if db.upsert_synced("mcp", rid, rname, r.get("description", ""), mdata):
                     added["mcp"] = added.get("mcp", 0) + 1
                 continue
             seen_a.add(rid)

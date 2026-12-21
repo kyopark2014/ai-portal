@@ -79,13 +79,14 @@ def test_unusable_model_and_duplicate(env):
 
 def test_mcp_and_skill_selected(env, monkeypatch):
     monkeypatch.setattr(agent_create, "storage_bucket", lambda: "storage-for-ai-portal-test")
+    monkeypatch.setattr(catalog, "storage_bucket", lambda: "b")
     mid = db.insert_item("mcp", "srv", "", "a@x.com", {"endpoint": "https://e.example/mcp"})
     _grant(mid)
-    sid = db.insert_item("skill", "sk", "", "a@x.com", {"source_type": "s3", "s3_uri": "s3://b/p"})
+    sid = db.insert_item("skill", "sk", "", "a@x.com", {"source_type": "s3", "s3_uri": "s3://b/skills/a@x.com/sk/"})
     assert post(client(), mcp_ids=[mid], skill_ids=[sid]).status_code == 200
     kw = env[0]
     assert kw["tools"][0]["type"] == "remote_mcp"
-    assert {"s3": {"uri": "s3://b/p/"}} in kw["skills"]
+    assert {"s3": {"uri": "s3://b/skills/a@x.com/sk/"}} in kw["skills"]
     assert any((s.get("s3") or {}).get("uri", "").endswith("skills/doc-sharing/") for s in kw["skills"])
 
 

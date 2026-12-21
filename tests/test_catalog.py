@@ -492,3 +492,61 @@ def test_approved_skill_and_prompt_are_marked_usable_without_usage_request(env):
     assert client("b@x.com").get("/api/catalog/prompt").json()["items"][0]["usable"] is True
     db.update_item(pid, registry_status="PENDING_APPROVAL")
     assert "usable" not in client("a@x.com").get("/api/catalog/prompt").json()["items"][0]
+
+
+def test_mcp_runtime_attached_to_jwt_gateway_defaults_to_approval_required(env, monkeypatch):
+    """CWE-1220: hr-advisor runtime attached to the JWT gateway is marked approval_required
+    by default on first sync so the interceptor rejects tools/call for unapproved users.
+
+    An MCP runtime attached to an IAM (non-JWT) gateway, or to no gateway, stays unflagged
+    so today's behaviour is preserved.
+    """
+    monkeypatch.setenv("GATEWAY_REGIONS", "us-west-2")
+    monkeypatch.setattr(aws, "list_all_prompts", lambda: [])
+    monkeypatch.setattr(aws, "list_harnesses", lambda: [])
+    runtime_items = [
+        {"agentRuntimeId": "rt-hr", "agentRuntimeName": "hr_advisor",
+         "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/rt-hr",
+         "status": "READY", "agentRuntimeVersion": "1", "description": ""},
+        {"agentRuntimeId": "rt-km", "agentRuntimeName": "knowledge_mcp",
+         "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/rt-km",
+         "status": "READY", "agentRuntimeVersion": "1", "description": ""},
+        {"agentRuntimeId": "rt-free", "agentRuntimeName": "orphan_mcp",
+         "agentRuntimeArn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/rt-free",
+         "status": "READY", "agentRuntimeVersion": "1", "description": ""},
+    ]
+    monkeypatch.setattr(aws, "list_runtimes", lambda: runtime_items)
+    monkeypatch.setattr(aws, "runtime_info", lambda rid: {"protocol": "MCP"})
+    monkeypatch.setattr(aws, "runtime_mcp_url", lambda arn: f"https://{arn.rsplit('/',1)[-1]}.example/mcp")
+    gateways = [
+        {"gatewayId": "gw-ai-portal", "name": "gw-ai-portal", "status": "READY", "description": "",
+         "authorizerType": "CUSTOM_JWT", "protocolType": "MCP"},
+        {"gatewayId": "gw-iam", "name": "gw-iam", "status": "READY", "description": "",
+         "authorizerType": "AWS_IAM", "protocolType": "MCP"},
+    ]
+    monkeypatch.setattr(aws, "list_gateways", lambda reg=None: gateways)
+    monkeypatch.setattr(aws, "get_gateway", lambda gid, reg=None: {"gatewayUrl": f"https://{gid}.example/mcp"})
+    targets_by_gw = {"gw-ai-portal": ["hr-advisor"], "gw-iam": ["orphan-mcp"]}
+    monkeypatch.setattr(aws, "list_gateway_target_names",
+                        lambda gid, reg=None: targets_by_gw.get(gid, []))
+
+    catalog.sync_all()
+    items = {i["ext_id"]: i for i in db.list_items("mcp") if i["ext_id"]}
+    # Attack case: hr-advisor is now approval_required so the interceptor's
+    # _is_approved will fail-closed for callers not in approved_users.
+    hr = items["runtime:rt-hr"]["data"]
+    assert hr["approval_required"] is True
+    assert hr["approval_gateway_id"] == "gw-ai-portal"
+    # Valid-input case: runtime without a JWT gateway target stays unflagged.
+    assert items["runtime:rt-km"]["data"].get("approval_required") is None
+    # IAM-only gateway target does not force approval_required.
+    assert items["runtime:rt-free"]["data"].get("approval_required") is None
+
+    # On a subsequent sync, admin-managed state is preserved: once an admin
+    # unbinds, re-syncing must not re-enable approval_required.
+    hr_id = items["runtime:rt-hr"]["id"]
+    merged = {**items["runtime:rt-hr"]["data"], "approval_required": False}
+    merged.pop("approval_gateway_id", None)
+    db.update_item(hr_id, data=merged)
+    catalog.sync_all()
+    assert db.get_item(hr_id)["data"].get("approval_required") is False

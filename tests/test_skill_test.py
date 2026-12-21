@@ -26,8 +26,8 @@ def client(email="a@x.com"):
     return c
 
 
-def src(**d):
-    return mcp_test.skill_source({"data": d})
+def src(owner="a@x.com", **d):
+    return mcp_test.skill_source({"owner": owner, "data": d})
 
 
 @pytest.mark.parametrize("data,expect", [
@@ -43,11 +43,12 @@ def src(**d):
     ({"source_type": "git", "git_url": "https://github.com/o/r/tree/main/a/b", "subdirectory": "override"},      # 명시한 subdirectory 가 우선
      {"git": {"url": "https://github.com/o/r", "path": "override"}}),
     ({"source_type": "git", "git_url": "https://github.com/o/r"}, {"git": {"url": "https://github.com/o/r"}}),
-    ({"source_type": "s3", "s3_uri": "s3://bucket/skills/my-skill"}, {"s3": {"uri": "s3://bucket/skills/my-skill/"}}),
+    ({"source_type": "s3", "s3_uri": "s3://bucket/skills/a@x.com/my-skill"}, {"s3": {"uri": "s3://bucket/skills/a@x.com/my-skill/"}}),
     ({"source_type": "git", "git_url": "https://github.com/o/private", "credential_provider_arn": "arn:aws:bedrock-agentcore:us-west-2:1:token-vault/x", "git_username": "bob"},
      {"git": {"url": "https://github.com/o/private", "auth": {"credentialArn": "arn:aws:bedrock-agentcore:us-west-2:1:token-vault/x", "username": "bob"}}}),
 ])
-def test_skill_source_mapping(data, expect):
+def test_skill_source_mapping(data, expect, monkeypatch):
+    monkeypatch.setenv("STORAGE_BUCKET", "bucket")
     assert src(**data) == expect
 
 
@@ -170,8 +171,65 @@ def _up(monkeypatch, files, name="My Skill"):
     return r, s3
 
 
-def test_s3_zip_uri_is_a_directory():
-    assert src(source_type="s3", s3_uri="s3://b/skills/u/s/skill.zip") == {"s3": {"uri": "s3://b/skills/u/s/skill.zip/"}}
+def test_s3_zip_uri_is_a_directory(monkeypatch):
+    monkeypatch.setenv("STORAGE_BUCKET", "b")
+    assert src(source_type="s3", s3_uri="s3://b/skills/a@x.com/s/skill.zip") == {"s3": {"uri": "s3://b/skills/a@x.com/s/skill.zip/"}}
+
+
+# ── Owner-scoped S3 URI binding (CWE-639 fix) ──
+@pytest.mark.parametrize("owner,uri", [
+    ("a@x.com", "s3://bkt/skills/b@x.com/victim/contents/"),   # 남의 사용자 폴더
+    ("a@x.com", "s3://other/skills/a@x.com/x/contents/"),      # 포털 저장소 버킷이 아님
+    ("a@x.com", "s3://bkt/arbitrary/path/"),                   # skills/ 하위가 아님
+    ("a@x.com", "s3://bkt/skills/a@x.com/"),                   # 사용자 프리픽스 자체(하위 없음)
+])
+def test_skill_source_rejects_foreign_s3_uri(monkeypatch, owner, uri):
+    monkeypatch.setenv("STORAGE_BUCKET", "bkt")
+    with pytest.raises(HTTPException) as e:
+        mcp_test.skill_source({"owner": owner, "data": {"source_type": "s3", "s3_uri": uri}})
+    assert e.value.status_code in (403, 422)
+
+
+def test_skill_source_accepts_owner_prefix_and_recorded_s3_prefix(monkeypatch):
+    monkeypatch.setenv("STORAGE_BUCKET", "bkt")
+    # 소유자의 skills/{uid}/ 하위는 허용
+    assert mcp_test.skill_source({"owner": "a@x.com", "data": {"source_type": "s3",
+                                                                "s3_uri": "s3://bkt/skills/a@x.com/my/contents/"}}) \
+        == {"s3": {"uri": "s3://bkt/skills/a@x.com/my/contents/"}}
+    # 항목에 기록된 s3_prefix 하위도 허용(업로드 경로)
+    assert mcp_test.skill_source({"owner": "a@x.com", "data": {"source_type": "s3",
+                                                                "s3_uri": "s3://bkt/skills/a@x.com/my/contents/",
+                                                                "s3_prefix": "skills/a@x.com/my/"}}) \
+        == {"s3": {"uri": "s3://bkt/skills/a@x.com/my/contents/"}}
+
+
+def test_create_skill_rejects_foreign_s3_uri_for_non_admin(env, monkeypatch):
+    monkeypatch.setenv("STORAGE_BUCKET", "bkt")
+    monkeypatch.setattr(catalog, "_ensure_name_free", lambda *a, **k: None)
+    monkeypatch.setattr(catalog, "selected_registry", lambda: "")
+    r = client("a@x.com").post("/api/skills", json={"name": "probe", "source_type": "s3",
+                                                      "s3_uri": "s3://bkt/skills/b@x.com/victim/contents/"})
+    assert r.status_code == 403
+
+
+def test_create_skill_accepts_own_prefix(env, monkeypatch):
+    monkeypatch.setenv("STORAGE_BUCKET", "bkt")
+    monkeypatch.setattr(catalog, "_ensure_name_free", lambda *a, **k: None)
+    monkeypatch.setattr(catalog, "selected_registry", lambda: "")
+    r = client("a@x.com").post("/api/skills", json={"name": "mine", "source_type": "s3",
+                                                      "s3_uri": "s3://bkt/skills/a@x.com/mine/contents/"})
+    assert r.status_code == 200, r.text
+
+
+def test_skill_chat_rejects_foreign_s3_uri(env, monkeypatch):
+    monkeypatch.setenv("STORAGE_BUCKET", "bkt")
+    # 공격자(b@x.com)가 소유하는 S3 skill 이 다른 사용자의 폴더를 가리키도록 DB 에 직접 삽입
+    iid = db.insert_item("skill", "probe", "", "b@x.com", {"source_type": "s3",
+                                                            "s3_uri": "s3://bkt/skills/a@x.com/victim/contents/"})
+    db.update_item(iid, registry_status="APPROVED")   # 가시성 필터는 고려 대상이 아니고, skill_source 단계에서 막히는지만 확인
+    body = {"session_id": "s" * 36, "messages": [{"role": "user", "content": "print"}]}
+    r = client("b@x.com").post(f"/api/skills/{iid}/chat", json=body)
+    assert r.status_code == 403
 
 
 def test_upload_extracts_to_contents_dir(env, monkeypatch):
