@@ -314,3 +314,34 @@ def test_runtime_register_requires_gateway_and_binds_target(env, monkeypatch):
     assert r["registry_record_id"]
     gws = a.get("/api/gateways").json()["items"]
     assert any(x["id"] == gw for x in gws)
+
+
+def test_runtime_register_adopts_existing_registry_after_target_bound(env, monkeypatch):
+    """Gateway Target 은 이미 있는데 Registry record 만 충돌하면 기존 record 에 다시 연결한다."""
+    from botocore.exceptions import ClientError
+    class Reg:
+        def list_registry_records(self, registryId, **k):
+            return {"registryRecords": [{"recordId": "recLast30", "name": "last30days", "status": "DRAFT", "recordType": "MCP"}]}
+        def get_registry_record(self, registryId, recordId):
+            return {"recordId": "recLast30", "name": "last30days", "status": "DRAFT", "recordType": "MCP"}
+    monkeypatch.setenv("REGISTRY_ID", "REG")
+    monkeypatch.setattr(aws, "registry_client", lambda: Reg())
+    monkeypatch.setattr(aws, "ensure_runtime_gateway_target", lambda *a, **k: "tgt-ready")
+    monkeypatch.setattr(aws, "create_record", lambda *a, **k: (_ for _ in ()).throw(
+        ClientError({"Error": {"Code": "ConflictException",
+                               "Message": "A record with name 'last30days' and version '1.0' already exists in registry wb1WP3SlmofUBcbJ"}},
+                    "CreateRegistryRecord")))
+    gw = db.insert_item("mcp", "gw-team", "", OWNER,
+                        {"kind": "gateway", "authorizer": "AWS_IAM", "gateway_id": "gw-iam-1",
+                         "endpoint": "https://gw.example", "status": "READY", "region": "us-west-2"})
+    rt = db.insert_item("mcp", "last30days", "", OWNER,
+                        {"kind": "runtime", "auth": "IAM", "endpoint": "https://rt.example/mcp",
+                         "arn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/last30days",
+                         "status": "READY", "region": "us-west-2",
+                         "approval_required": True, "approval_gateway_id": "gw-iam-1",
+                         "approval_gateway_item_id": gw, "approval_gateway_name": "gw-team",
+                         "approval_target_id": "tgt-ready"})
+    r = client(OWNER).post(f"/api/catalog/mcp/{rt}/register", json={"gateway_item_id": gw})
+    assert r.status_code == 200
+    assert r.json()["registry_record_id"] == "recLast30" and r.json()["registry_status"] == "DRAFT"
+

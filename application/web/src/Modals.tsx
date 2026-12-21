@@ -413,38 +413,46 @@ export function DetailModal({ item, user, onClose, onChanged, onDeleted }: {
     return i;
   }
 
+  function afterRegister(i: api.Item, withGateway: boolean) {
+    upd(i); loadUsage();
+    const via = withGateway ? "Gateway Target 연결 후 " : "";
+    setMsg(i.registry_status === "APPROVED" ? `${via}등록이 완료되었습니다.${needsUsage ? " 이제 사용 신청할 수 있습니다." : ""}`
+      : i.registry_status === "PENDING_APPROVAL" ? `${via}등록 승인 요청을 보냈습니다.`
+      : i.registry_status === "DRAFT" && !withGateway ? "Registry에 DRAFT로 등록했습니다."
+      : withGateway ? `${via}Registry에 ${i.registry_status ?? "DRAFT"}로 등록했습니다.`
+      : `등록 상태: ${i.registry_status ?? "확인 중"}`);
+  }
+
   function startRegistration(mode: "register" | "register-try") {
+    // Runtime MCP: Gateway Target 이 이미 있으면 선택 창 없이 그 Gateway 로 등록한다.
     if (isRuntimeMcp && !item.registry_record_id) {
+      const gwId = d.approval_gateway_item_id as number | undefined;
+      if (gwId) {
+        if (mode === "register") {
+          run(() => requestRegistration(gwId), (i) => afterRegister(i, true));
+        } else {
+          run(() => api.registerItem(item.kind, item.id, { gateway_item_id: gwId }), (i) => afterRegister(i, true));
+        }
+        return;
+      }
       setPickGw(mode);
       return;
     }
     if (mode === "register") {
-      run(() => requestRegistration(), (i) => {
-        upd(i); loadUsage();
-        setMsg(i.registry_status === "APPROVED" ? "등록이 완료되었습니다. 이제 사용 신청할 수 있습니다."
-          : i.registry_status === "PENDING_APPROVAL" ? "등록 승인 요청을 보냈습니다."
-          : `등록 상태: ${i.registry_status ?? "확인 중"}`);
-      });
+      run(() => requestRegistration(), (i) => afterRegister(i, false));
       return;
     }
-    run(() => api.registerItem(item.kind, item.id), (i) => { upd(i); setMsg("Registry에 DRAFT로 등록했습니다."); });
+    run(() => api.registerItem(item.kind, item.id), (i) => afterRegister(i, false));
   }
 
   function onGatewayPicked(gatewayItemId: number) {
     const mode = pickGw;
     setPickGw(null);
     if (mode === "register") {
-      run(() => requestRegistration(gatewayItemId), (i) => {
-        upd(i); loadUsage();
-        setMsg(i.registry_status === "APPROVED" ? "등록이 완료되었습니다. Gateway Target 연결 후 사용 신청할 수 있습니다."
-          : i.registry_status === "PENDING_APPROVAL" ? "Gateway Target 연결 후 등록 승인 요청을 보냈습니다."
-          : `등록 상태: ${i.registry_status ?? "확인 중"}`);
-      });
+      run(() => requestRegistration(gatewayItemId), (i) => afterRegister(i, true));
       return;
     }
-    run(() => api.registerItem(item.kind, item.id, { gateway_item_id: gatewayItemId }), (i) => {
-      upd(i); setMsg(`Gateway Target 연결 후 Registry에 DRAFT로 등록했습니다.`);
-    });
+    run(() => api.registerItem(item.kind, item.id, { gateway_item_id: gatewayItemId }), (i) => afterRegister(i, true));
   }
 
   const usageAction = (() => {
@@ -636,7 +644,9 @@ export function DetailModal({ item, user, onClose, onChanged, onDeleted }: {
             <button className="btn" disabled={busy || !reg}
               onClick={() => startRegistration("register-try")}>Registry 등록 시도</button>
             <p className="hint">{isRuntimeMcp
-              ? "Runtime MCP 는 Gateway 를 선택한 뒤 해당 Gateway 에 Target 으로 붙이고 Registry 에 등록합니다."
+              ? (d.approval_gateway_item_id
+                ? `이미 Gateway "${d.approval_gateway_name || d.approval_gateway_id}" Target 으로 연결되어 있습니다. 등록 시 그 Gateway 로 Registry 에 등록합니다.`
+                : "Runtime MCP 는 Gateway 를 선택한 뒤 해당 Gateway 에 Target 으로 붙이고 Registry 에 등록합니다.")
               : "등록이 완료되어야 일반 사용자에게 노출되고, 사용 신청을 받을 수 있습니다."}</p>
           </>
         ) : null}

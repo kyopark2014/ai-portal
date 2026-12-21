@@ -25,6 +25,12 @@ class FakeRegistry:
     def list_registry_records(self, registryId, **kw):
         return {"registryRecords": list(FakeRegistry.records)}
 
+    def get_registry_record(self, registryId, recordId):
+        for r in FakeRegistry.records:
+            if r.get("recordId") == recordId:
+                return r
+        raise AssertionError(f"record not found: {recordId}")
+
 
 def client(email):
     c = TestClient(server.app)
@@ -444,6 +450,34 @@ def test_create_allows_name_when_registry_has_no_match(env, monkeypatch):
     FakeRegistry.records = [{"recordId": "r1", "name": "other", "status": "APPROVED"}]
     r = client("a@x.com").post("/api/mcp", json={"name": "last30days", "endpoint": "https://e.example/mcp"})
     assert r.status_code == 200
+
+
+def test_register_adopts_existing_record_on_conflict(env, monkeypatch):
+    """Registry 에 같은 이름 record 가 이미 있고 포털 연결만 없으면 재등록 시 기존 record 에 연결한다."""
+    from botocore.exceptions import ClientError
+    monkeypatch.setenv("REGISTRY_ID", "REG")
+    FakeRegistry.records = [{"recordId": "recExist1", "name": "last30days", "status": "APPROVED", "recordType": "MCP"}]
+    monkeypatch.setattr(aws, "create_record", lambda *a, **k: (_ for _ in ()).throw(
+        ClientError({"Error": {"Code": "ConflictException",
+                               "Message": "A record with name 'last30days' and version '1.0' already exists"}},
+                    "CreateRegistryRecord")))
+    iid = db.insert_item("mcp", "last30days", "", "a@x.com",
+                         {"kind": "custom", "endpoint": "https://e.example/mcp", "headers": []})
+    r = client("a@x.com").post(f"/api/catalog/mcp/{iid}/register").json()
+    assert r["registry_record_id"] == "recExist1" and r["registry_status"] == "APPROVED"
+
+
+def test_register_conflict_rejects_when_other_type_owns_name(env, monkeypatch):
+    """같은 이름이 다른 종류(SKILL 등) record 이면 재연결하지 않고 409."""
+    from botocore.exceptions import ClientError
+    monkeypatch.setenv("REGISTRY_ID", "REG")
+    FakeRegistry.records = [{"recordId": "recSkill1", "name": "last30days", "status": "APPROVED", "recordType": "SKILL"}]
+    monkeypatch.setattr(aws, "create_record", lambda *a, **k: (_ for _ in ()).throw(
+        ClientError({"Error": {"Code": "ConflictException", "Message": "exists"}}, "CreateRegistryRecord")))
+    iid = db.insert_item("mcp", "last30days", "", "a@x.com",
+                         {"kind": "custom", "endpoint": "https://e.example/mcp", "headers": []})
+    r = client("a@x.com").post(f"/api/catalog/mcp/{iid}/register")
+    assert r.status_code == 409 and "SKILL" in r.json()["detail"] and not db.get_item(iid)["registry_record_id"]
 
 
 def test_approved_skill_and_prompt_are_marked_usable_without_usage_request(env):

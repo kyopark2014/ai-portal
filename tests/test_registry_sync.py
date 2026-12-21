@@ -72,6 +72,22 @@ def test_links_to_existing_synced_item_instead_of_duplicating(env, monkeypatch):
     assert db.list_items("prompt")[0]["data"]["text"] == "body"                                    # 기존 데이터 보존
 
 
+def test_links_runtime_mcp_by_name_when_endpoint_differs(env, monkeypatch):
+    """포털 연결만 끊긴 Runtime MCP 는 endpoint 가 달라도 같은 이름으로 Registry record 에 다시 붙인다."""
+    iid = db.insert_item(
+        "mcp", "last30days", "", "a@x.com",
+        {"kind": "runtime", "endpoint": "https://runtime.example/mcp", "arn": "arn:aws:bedrock-agentcore:us-west-2:1:runtime/x",
+         "status": "READY"},
+        source="aws", ext_id="runtime:x")
+    mcp = rec("rLast", "MCP", "last30days", "APPROVED", mcpServer={"data": j(
+        {"remotes": [{"type": "streamable-http", "url": "https://other.example/mcp"}]})})
+    use(monkeypatch, mcp)
+    assert catalog.sync_registry() == {"linked": 1, "created": 0, "updated": 0}
+    it = db.get_item(iid)
+    assert it["registry_record_id"] == "rLast" and it["registry_status"] == "APPROVED"
+    assert it["data"]["kind"] == "runtime" and it["data"]["endpoint"] == "https://runtime.example/mcp"
+
+
 def test_is_idempotent_and_follows_status_changes(env, monkeypatch):
     reg = use(monkeypatch, PROMPT)
     catalog.sync_registry()

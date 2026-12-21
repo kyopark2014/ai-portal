@@ -87,6 +87,7 @@ export default function App() {
   const [agentId, setAgentId] = useState<number | null>(urlAgent());
   const [tasks, setTasks] = useState<Task[]>([]);
   const [taskId, setTaskId] = useState<string | null>(null);
+  const [tasksLoading, setTasksLoading] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [streamEvents, setStreamEvents] = useState<ToolEvent[]>([]);
@@ -196,18 +197,21 @@ export default function App() {
 
   // agent 를 고르면 그 agent 의 task 목록을 읽고, 가장 최근 task 를 연다(없으면 빈 화면에서 시작).
   // CREATING 중에는 채팅 진입을 하지 않는다.
+  // 목록/openTask 가 끝날 때까지 입력을 막아, 로딩 중에 보낸 질문이 openTask 의 setMessages 에 덮어쓰이지 않게 한다.
   useEffect(() => {
     abortAllTasks(); pendingSteer.current = null; setStreaming(false); setStreamEvents([]); setChatErr("");
     queuedRef.current = {}; setQueued({}); setPaused({});
     setTasks([]); setTaskId(null); setMessages([]);
-    if (agentId === null || !user || agentCreating) return;
+    if (agentId === null || !user || agentCreating) { setTasksLoading(false); return; }
     let alive = true;
+    setTasksLoading(true);
     api.listTasks(agentId).then(async (list) => {
       if (!alive) return;
       setTasks(list);
       const first = [...list].sort((a, b) => b.updated_at - a.updated_at)[0];
       if (first) await openTask(agentId, first.id, alive);
-    }).catch((e) => alive && setChatErr(e.message));
+      if (alive) setTasksLoading(false);
+    }).catch((e) => { if (alive) { setChatErr(e.message); setTasksLoading(false); } });
     return () => { alive = false; };
   }, [agentId, user, agentCreating]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -313,21 +317,27 @@ export default function App() {
     setPaused((p) => { if (!p[taskId]) return p; const n = { ...p }; delete n[taskId]; return n; });
   }
 
+  /** 보고 있는 task 에 사용자 메시지를 즉시 올린다(네트워크 대기 전에 화면이 비지 않게). */
+  function showUserMessage(text: string) {
+    setChatErr("");
+    stick.current = true;
+    setMessages((cur) => [...cur, { role: "user", content: text, tool_events: [] }]);
+    setStreaming(true);
+    setStreamEvents([]);
+  }
+
   /** 질문 하나를 보내고 스트림을 받는다. 끝나면 서버가 저장한 대화로 화면을 맞추고, 중지가 아니면 대기열의 다음 메시지를 이어서 보낸다.
-   *  task 를 바꿔도 스트림은 계속되며, 보고 있는 task 일 때만 화면을 갱신한다. */
-  async function dispatch(tid: string, text: string) {
+   *  task 를 바꿔도 스트림은 계속되며, 보고 있는 task 일 때만 화면을 갱신한다.
+   *  alreadyShown: send() 가 createTask 전에 이미 질문을 올려 둔 경우 true(중복 추가 방지). */
+  async function dispatch(tid: string, text: string, alreadyShown = false) {
     if (agentId === null) return;
     busyTasks.current.add(tid);
     pendingUserByTask.current[tid] = text;
     errByTask.current[tid] = "";
     streamByTask.current[tid] = [];
     const onView = () => viewTask.current === tid;
-    if (onView()) {
-      setChatErr("");
-      stick.current = true;
-      setMessages((cur) => [...cur, { role: "user", content: text, tool_events: [] }]);
-      setStreaming(true); setStreamEvents([]);
-    }
+    if (onView() && !alreadyShown) showUserMessage(text);
+    else if (onView() && alreadyShown) { setStreaming(true); setStreamEvents([]); }
     const baseline = onView()
       ? messagesRef.current.filter((m) => m.seq !== undefined).length
       : (await api.getTask(agentId, tid).catch(() => ({ messages: [] as Message[] }))).messages.length;
@@ -400,16 +410,33 @@ export default function App() {
       setQueue(taskId, [...(queuedRef.current[taskId] ?? []), { id: crypto.randomUUID?.() ?? String(Date.now() + Math.random()), text }]);
       return;
     }
-    setChatErr("");
+    // createTask 등 네트워크 대기 전에 질문을 바로 보여 준다. setTaskId 직후 리렌더 전이라 viewTask 가
+    // 아직 null 인 동안 dispatch 의 onView() 가 false 가 되어 빈 화면이 유지되던 문제를 막는다.
+    showUserMessage(text);
     let tid = taskId;
     try {
-      if (!tid) { const created = await api.createTask(agentId); tid = created.id; setTasks((cur) => [created, ...cur]); setTaskId(tid); }
-    } catch (e: any) { setChatErr(e.message); return; }
+      if (!tid) {
+        const created = await api.createTask(agentId);
+        tid = created.id;
+        setTasks((cur) => [created, ...cur]);
+        setTaskId(tid);
+        viewTask.current = tid;
+      }
+    } catch (e: any) {
+      setChatErr(e.message);
+      setMessages((cur) => cur.slice(0, -1));
+      setStreaming(false);
+      setStreamEvents([]);
+      return;
+    }
     if (busyTasks.current.has(tid)) {
+      setMessages((cur) => cur.slice(0, -1));
+      setStreaming(false);
+      setStreamEvents([]);
       setQueue(tid, [...(queuedRef.current[tid] ?? []), { id: crypto.randomUUID?.() ?? String(Date.now() + Math.random()), text }]);
       return;
     }
-    await dispatch(tid, text);
+    await dispatch(tid, text, true);
   };
   const removeQueued = (id: string) => {
     if (!taskId) return;
@@ -461,7 +488,6 @@ export default function App() {
   const row = (t: Task) => (
     <TaskListItem key={t.id} task={t} active={t.id === taskId} onSelect={() => agentId !== null && openTask(agentId, t.id)}
       onDelete={() => removeTask(t)} onRename={(title) => renameTask(t, title)} onTogglePin={() => pinTask(t)} />);
-  const lastIsUser = messages[messages.length - 1]?.role === "user";
 
   return (
     <div className={`app-shell${sidebarOpen ? " sidebar-open" : ""}`}>
@@ -528,12 +554,12 @@ export default function App() {
                 {messages.map((m, i) => <MessageBubble key={m.seq ?? `m${i}`} role={m.role} content={m.content} toolEvents={m.tool_events} />)}
                 {streaming && (streamEvents.length > 0
                   ? <MessageBubble role="assistant" content="" toolEvents={streamEvents} />
-                  : lastIsUser && <div className="message-row assistant"><div className="streaming-indicator" aria-label="Thinking">Thinking<span className="thinking-ellipsis" aria-hidden="true" /></div></div>)}
+                  : <div className="message-row assistant"><div className="streaming-indicator" aria-label="Thinking">Thinking<span className="thinking-ellipsis" aria-hidden="true" /></div></div>)}
                 {chatErr && <p className="modal-error" role="alert">{chatErr}</p>}
                 <div ref={bottomRef} />
               </div>
             </div>
-            <ChatInput disabled={agentId === null} waiting={streaming} onSend={send}
+            <ChatInput disabled={agentId === null || tasksLoading} waiting={streaming} onSend={send}
               onStop={() => { if (taskId) abortTask(taskId); }} focusKey={`${agentId}:${taskId}`}
               queuedMessages={taskId ? queued[taskId] ?? [] : []} queuePaused={Boolean(taskId && paused[taskId])}
               onRemoveQueued={removeQueued} onSteerQueued={steerQueued} onResumeQueue={resumeQueue} />

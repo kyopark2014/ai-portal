@@ -856,6 +856,7 @@ def _sync_gateways(extra_keep: set[str] = frozenset()) -> int:
 
 
 _KIND_OF = {"MCP": "mcp", "AGENT": "agent", "SKILL": "skill", "CUSTOM": "prompt", "GATEWAY": "mcp"}
+_TYPE_OF = {"mcp": "MCP", "agent": "AGENT", "skill": "SKILL", "prompt": "CUSTOM"}
 
 
 def _loads(v: str | None) -> dict:
@@ -951,9 +952,13 @@ def sync_registry() -> dict[str, int]:
         key = _ext_key(kind, data)
         target = next((i for i in db.list_items(kind) if key and i["ext_id"] in (key, f"prompt:{key}")
                        and not i["registry_record_id"]), None)
-        if target is None and kind == "mcp":              # Gateway 항목은 endpoint 로 찾는다
+        if target is None and kind == "mcp":              # Gateway·Runtime MCP 는 endpoint 로 찾는다
             target = next((i for i in db.list_items("mcp") if i["data"].get("endpoint") == data["endpoint"]
                            and not i["registry_record_id"]), None)
+        if target is None:                                # 포털 연결만 끊긴 경우: 같은 이름 항목에 다시 연결
+            want = full.get("name") or aws.slug(full.get("displayName") or "")
+            target = next((i for i in db.list_items(kind)
+                           if not i["registry_record_id"] and aws.slug(i["name"]) == want), None)
         if target:
             db.update_item(target["id"], registry_id=rid, registry_record_id=r["recordId"], registry_status=r["status"])
             linked += 1
@@ -1064,8 +1069,35 @@ def registry_info(user: auth.User = Depends(auth.current_user)):
             "auto_approval": "APPROVE_ALL" in rules}
 
 
+def _find_registry_record_by_name(registry_id: str, name: str) -> dict | None:
+    """Registry 에서 slug(name) 과 같은 이름의 record 를 찾아 상세를 돌려준다. 없으면 None."""
+    want, token = aws.slug(name), None
+    client = aws.registry_client()
+    while True:
+        page = client.list_registry_records(registryId=registry_id, **({"nextToken": token} if token else {}))
+        for rec in page.get("registryRecords", []):
+            if rec.get("name") == want:
+                try:
+                    return client.get_registry_record(registryId=registry_id, recordId=rec["recordId"])
+                except (ClientError, BotoCoreError):
+                    return rec
+        token = page.get("nextToken")
+        if not token:
+            return None
+
+
+def _adopt_registry_record(item_id: int, registry_id: str, rec: dict) -> None:
+    """이미 있는 Registry record 를 포털 항목에 연결한다(재등록 충돌·동기화 누락 복구)."""
+    db.update_item(item_id, registry_id=registry_id, registry_record_id=rec["recordId"],
+                   registry_status=rec.get("status") or "DRAFT")
+
+
 def _register_core(item_id: int) -> None:
-    """항목을 Registry record 로 만든다. prompt 는 먼저 불변 버전을 게시해 그 버전을 가리킨다."""
+    """항목을 Registry record 로 만든다. prompt 는 먼저 불변 버전을 게시해 그 버전을 가리킨다.
+
+    같은 이름·버전의 record 가 이미 있으면(포털 연결만 끊긴 경우) 새로 만들지 않고 기존 record 에 다시 연결한다.
+    다른 종류·다른 항목이 그 이름을 쓰고 있으면 409 로 거절한다.
+    """
     it = db.get_item(item_id)
     rid = selected_registry()
     if not rid:
@@ -1078,7 +1110,26 @@ def _register_core(item_id: int) -> None:
             it["data"] = {**it["data"], **_prompt_data(v)}
             db.update_item(item_id, data=it["data"])
         r = aws.create_record(rid, it)
-    except (ClientError, BotoCoreError) as e:
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "ConflictException":
+            raise aws_err(e)
+        want = aws.slug(it["name"])
+        existing = _find_registry_record_by_name(rid, it["name"])
+        if not existing:
+            raise HTTPException(409, f"같은 이름('{want}')의 record 가 Registry 에 이미 있습니다. "
+                                     "기존 record 를 찾거나 이름을 바꾼 뒤 다시 시도하세요.")
+        other = db.find_by_record(existing["recordId"])
+        if other and other["id"] != item_id:
+            raise HTTPException(409, f"같은 이름('{want}')의 record 가 이미 다른 항목(#{other['id']} {other['kind']})에 "
+                                     f"연결되어 있습니다. 이름을 바꾸거나 그쪽 등록을 취소하세요.")
+        expected = _TYPE_OF.get(it["kind"])
+        got = existing.get("recordType")
+        if got and expected and got != expected:
+            raise HTTPException(409, f"같은 이름('{want}')의 {got} record 가 Registry 에 이미 있습니다 "
+                                     f"(이 항목은 {expected}). 이름을 바꾸거나 기존 record 를 삭제하세요.")
+        _adopt_registry_record(item_id, rid, existing)
+        return
+    except BotoCoreError as e:
         raise aws_err(e)
     # 자동화 스레드는 이 함수가 끝난 뒤에 시작되므로(_created) 여기서의 기록과 겹치지 않는다.
     db.update_item(item_id, registry_id=rid, registry_record_id=aws.record_id_from_arn(r["recordArn"]),

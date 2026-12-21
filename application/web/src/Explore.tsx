@@ -45,10 +45,9 @@ function ApprovalBadge({ data }: { data: Record<string, any> | undefined }) {
   return b ? <span className={b.cls}>{b.text}</span> : null;
 }
 
-/** Runtime 카드 정렬: 승인 완료 → 등록 → 그 외. 작을수록 위. */
+/** Runtime 카드 정렬: 사용 가능 → 등록 → 그 외. 작을수록 위. */
 function runtimeCardRank(it: Item): number {
-  const d = it.data || {};
-  if (d.kind === "runtime" && d.approval_required && d.approval_gateway_id) return 0; // 승인 완료
+  if (it.registry_status === "APPROVED" && it.usable) return 0; // 사용 가능
   if (it.registry_status === "APPROVED") return 1; // 등록
   if (it.registry_status === "PENDING_APPROVAL") return 2;
   if (it.registry_status === "DRAFT" || it.registry_status === "CREATING" || it.registry_status === "UPDATING") return 3;
@@ -208,7 +207,7 @@ export default function Explore({ user }: { user: User }) {
     if (kind === "mcp" && mcpSub !== "all") list = list.filter((i) => mcpSubOf(i) === mcpSub);
     if (mine) list = list.filter((i) => i.owner === user.email);
     return [...list].sort((a, b) => {
-      // Runtime: 승인 완료 → 등록 → 나머지
+      // Runtime: 사용 가능 → 등록 → 나머지
       if (kind === "mcp" && mcpSub === "runtime") {
         const ra = runtimeCardRank(a), rb = runtimeCardRank(b);
         if (ra !== rb) return ra - rb;
